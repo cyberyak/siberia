@@ -116,6 +116,56 @@ test('a stream can be reopened under the same name', () => {
   siberia.closeSubscriber(sub); siberia.closePublisher(pub);
 });
 
+// ---- CV ----
+test('a CV bank appears in the list with its project, and leaves it', () => {
+  const name = `${tag} cv list`, bank = siberia.cvBank(name);
+  let me = siberia.cvList().find((b) => b.name === name);
+  assert(me && me.project === name && me.tag === '' && me.ready && me.pid === process.pid);
+  assert.strictEqual(siberia.cvProject(bank, `${tag} show`), '');
+  me = siberia.cvList().find((b) => b.name === name);
+  assert(me.project === `${tag} show` && !me.ready);
+  siberia.cvReady(bank);
+  assert(siberia.cvList().find((b) => b.name === name).ready);
+  const second = siberia.cvBank(`${name} 2`);
+  assert.strictEqual(siberia.cvProject(second, `${tag} show`), '2');
+  siberia.cvCloseBank(second); siberia.cvCloseBank(bank);
+  assert(!siberia.cvList().some((b) => b.name === name));
+});
+
+test('CVs arrive with their details and values', () => {
+  const name = `${tag} cv values`, bank = siberia.cvBank(name);
+  const bass = siberia.cvAdd(bank, { key: 'rack1/audioin1.bass', label: 'Bass', group: 'Audio In 1', groupType: 'audioin', rate: 60 });
+  const lfo = siberia.cvAdd(bank, { key: 'rack1/lfo1.out', label: 'LFO', range: 'bipolar' });
+  const kick = siberia.cvAdd(bank, { key: 'rack1/audioin1.kick', label: 'Kick', kind: 'trigger' });
+  assert.deepStrictEqual([bass, lfo, kick], [0, 1, 2]);
+  assert.strictEqual(siberia.cvConnect(`${tag} cv nobody`), null);
+  const r = siberia.cvConnect(name), cat = siberia.cvCatalogue(r);
+  assert.strictEqual(cat.length, 3);
+  assert.deepStrictEqual({ ...cat[0] }, { index: 0, key: 'rack1/audioin1.bass', label: 'Bass', group: 'Audio In 1', groupType: 'audioin', range: 'unipolar', kind: 'continuous', shared: true, relayed: false, rate: 60 });
+  assert.strictEqual(cat[1].range, 'bipolar'); assert.strictEqual(cat[2].kind, 'trigger');
+  assert.strictEqual(cat.generation, siberia.cvGeneration(r));
+  assert.strictEqual(siberia.cvFind(r, 'rack1/lfo1.out'), 1); assert.strictEqual(siberia.cvFind(r, 'nope'), -1);
+  siberia.cvWriteMany(bank, 0, new Float32Array([0.25, -0.5]));
+  siberia.cvEdge(bank, kick);
+  const values = new Float32Array(8), seqs = new Uint32Array(8), edges = new Uint32Array(8);
+  assert.strictEqual(siberia.cvReadAll(r, values, seqs, edges), 3);
+  assert.deepStrictEqual([values[0], values[1], seqs[0], edges[2]], [0.25, -0.5, 1, 1]);
+  siberia.cvWrite(bank, bass, 2);
+  assert.strictEqual(siberia.cvRead(r, bass).value, 1); // clamped
+  siberia.cvShared(bank, bass, false);
+  assert.strictEqual(siberia.cvRead(r, bass), null);
+  assert.strictEqual(siberia.cvCatalogue(r)[0].shared, false);
+  siberia.cvRemove(bank, lfo);
+  assert.strictEqual(siberia.cvCatalogue(r).length, 2);
+  assert.strictEqual(siberia.cvReaders(bank), 1);
+  siberia.cvWant(r, kick, true); assert(siberia.cvWanted(bank, kick));
+  assert.strictEqual(siberia.cvInfo(r).project, name);
+  siberia.cvCloseBank(bank);
+  assert.strictEqual(siberia.cvRead(r, kick), 'closed');
+  assert.strictEqual(siberia.cvReadAll(r, values), 'closed');
+  siberia.cvClose(r);
+});
+
 test('the shared clock runs forward', () => { const a = siberia.now(); sleep(2); assert(siberia.now() > a); });
 test('stats report what was written', () => assert(siberia.stats().sends > 0));
 

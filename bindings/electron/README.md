@@ -87,3 +87,26 @@ const result = siberia.read(sub, 1920, 1080, rgbaBuffer); // true, null, or 'clo
 - `reportRefresh(sub, timeNs)`: tells the publisher when this display refreshes next, using `now()`'s clock.
 - `closePublisher(handle)`, `closeSubscriber(handle)`: call these before quitting.
 - `stats()`: send counts, timings and dropped frames.
+
+## CVs
+
+Named control values shared between apps, from [`docs/cv.md`](../../docs/cv.md). Values are copied in and out, because Electron's memory cage won't take an `ArrayBuffer` that points into shared memory. One call per frame moves every value.
+
+Publishing:
+
+- `cvBank(name)`: a handle. Throws if the name is in use.
+- `cvProject(bank, project, tag?)`: sets the project and returns the tag used: empty, or `2`, `3` and so on if another bank already has this project open. Clears ready.
+- `cvReady(bank)`: the project has fully loaded.
+- `cvAdd(bank, { key, label, group, groupType, range, kind, shared, relayed, rate })`: returns the CV's index. `range` is `'unipolar'` or `'bipolar'`, `kind` is `'continuous'`, `'gate'` or `'trigger'`, and `rate` is in Hz. Adding one again with the same details does nothing.
+- `cvWriteMany(bank, first, float32Array)`, `cvWrite(bank, index, value)`, `cvEdge(bank, index)`.
+- `cvRemove(bank, index)`, `cvShared(bank, index, on)`, `cvWanted(bank, index)`, `cvReaders(bank)`, `cvCloseBank(bank)`.
+
+Reading:
+
+- `cvList()`: banks on this Mac, as `{ name, project, tag, pid, ready }`, without connecting.
+- `cvConnect(name)`: a handle, or null if the bank isn't there.
+- `cvCatalogue(reader)`: an array of `{ index, key, label, group, groupType, range, kind, shared, relayed, rate }`, with a `generation` property, or `'closed'`.
+- `cvGeneration(reader)`: when it differs from the catalogue's, read the catalogue again.
+- `cvReadAll(reader, values, sequences?, edges?)`: fills a `Float32Array` and optional `Uint32Array`s by index, and returns how many, or `'closed'`. Unticked and removed CVs read as zero with sequence 0.
+- `cvRead(reader, index)`: `{ value, sequence, edges, timeNs }`, null, or `'closed'`.
+- `cvFind(reader, key)`, `cvInfo(reader)`, `cvWant(reader, index, on)`, `cvClose(reader)`.

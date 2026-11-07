@@ -1,4 +1,5 @@
 #include "siberia.h"
+#include "internal.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <dirent.h>
@@ -127,23 +128,24 @@ const char *siberia_status_text(int s) {
 
 /* ---- The registry: one small file per stream, naming its Mach service. ---- */
 
-static int registry_dir(char *out, size_t size) {
+/* Streams live in "siberia", CV banks in "siberia-cv". */
+int siberia__registry_dir(const char *kind, char *out, size_t size) {
   char tmp[900];
   if (!confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp)) return -1;
-  snprintf(out, size, "%ssiberia", tmp);
+  snprintf(out, size, "%s%s", tmp, kind);
   if (mkdir(out, 0700) && errno != EEXIST) return -1;
   return 0;
 }
 
-static int valid_name(const char *name) {
+int siberia__valid_name(const char *name) {
   if (!name) return 0;
   size_t n = strlen(name);
   return n > 0 && n <= SIBERIA_NAME_MAX;
 }
 
-static int stream_path(const char *name, char *out, size_t size) {
+int siberia__entry_path(const char *kind, const char *name, char *out, size_t size) {
   char dir[960], enc[SIBERIA_NAME_MAX * 3 + 1], *e = enc;
-  if (registry_dir(dir, sizeof dir)) return -1;
+  if (siberia__registry_dir(kind, dir, sizeof dir)) return -1;
   for (const unsigned char *c = (const unsigned char *)name; *c; c++) {
     if ((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '-' || *c == '_') *e++ = (char)*c;
     else e += sprintf(e, "%%%02X", *c);
@@ -153,7 +155,7 @@ static int stream_path(const char *name, char *out, size_t size) {
   return 0;
 }
 
-static void decode_name(const char *enc, char *out) {
+void siberia__decode_name(const char *enc, char *out) {
   int n = 0;
   for (; *enc && n < SIBERIA_NAME_MAX; n++) {
     unsigned v;
@@ -163,7 +165,7 @@ static void decode_name(const char *enc, char *out) {
   out[n] = 0;
 }
 
-static int read_entry(const char *path, int *pid, char *service, size_t size) {
+int siberia__read_entry(const char *path, int *pid, char *service, size_t size) {
   char fmt[32];
   FILE *f = fopen(path, "r");
   if (!f) return -1;
@@ -173,20 +175,20 @@ static int read_entry(const char *path, int *pid, char *service, size_t size) {
   return got == 2 ? 0 : -1;
 }
 
-static int pid_alive(int pid) { return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM); }
+int siberia__pid_alive(int pid) { return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM); }
 
 int siberia_list(siberia_stream_info *out, int max) {
   char dir[960], path[1280], service[128];
   int n = 0, pid;
-  if (!out || max <= 0 || registry_dir(dir, sizeof dir)) return 0;
+  if (!out || max <= 0 || siberia__registry_dir("siberia", dir, sizeof dir)) return 0;
   DIR *d = opendir(dir);
   if (!d) return 0;
   for (struct dirent *e; n < max && (e = readdir(d));) {
     if (e->d_name[0] == '.') continue;
     snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
-    if (read_entry(path, &pid, service, sizeof service)) continue;
-    if (!pid_alive(pid)) { unlink(path); continue; } /* left behind by a crash */
-    decode_name(e->d_name, out[n].name);
+    if (siberia__read_entry(path, &pid, service, sizeof service)) continue;
+    if (!siberia__pid_alive(pid)) { unlink(path); continue; } /* left behind by a crash */
+    siberia__decode_name(e->d_name, out[n].name);
     out[n++].pid = pid;
   }
   closedir(d);
@@ -194,7 +196,7 @@ int siberia_list(siberia_stream_info *out, int max) {
 }
 
 /* link() fails if the name exists, so two publishers can never both claim it. */
-static int claim_name(const char *path, const char *service) {
+int siberia__claim_name(const char *path, const char *service) {
   char tmp[1100], line[160], other[128];
   int pid;
   snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, getpid());
@@ -207,7 +209,7 @@ static int claim_name(const char *path, const char *service) {
   for (int i = 0; i < 2 && wrote == len; i++) {
     if (!link(tmp, path)) { status = SIBERIA_OK; break; }
     if (errno != EEXIST) { status = SIBERIA_ERR_SYSTEM; break; }
-    if (!read_entry(path, &pid, other, sizeof other) && pid_alive(pid)) break;
+    if (!siberia__read_entry(path, &pid, other, sizeof other) && siberia__pid_alive(pid)) break;
     unlink(path); /* left behind by a crash */
   }
   unlink(tmp);
@@ -307,7 +309,7 @@ static void signal_cancelled_ctx(void *ctx) { dispatch_semaphore_signal(((siberi
 
 int siberia_publisher_create(const char *name, const siberia_format *f, int max_subscribers, siberia_publisher **out) {
   static _Atomic uint32_t counter;
-  if (!out || !valid_name(name) || !f || !f->width || !f->height || !f->bytes_per_pixel || !f->pixel_format || max_subscribers < 1 || max_subscribers > MAX_READERS) return SIBERIA_ERR_ARGUMENT;
+  if (!out || !siberia__valid_name(name) || !f || !f->width || !f->height || !f->bytes_per_pixel || !f->pixel_format || max_subscribers < 1 || max_subscribers > MAX_READERS) return SIBERIA_ERR_ARGUMENT;
   siberia_publisher *p = calloc(1, sizeof *p);
   if (!p) return SIBERIA_ERR_SYSTEM;
   mach_port_t task = mach_task_self();
@@ -330,8 +332,8 @@ int siberia_publisher_create(const char *name, const siberia_format *f, int max_
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   if (bootstrap_register(bootstrap_port, service, p->service) != KERN_SUCCESS) goto fail;
 #pragma clang diagnostic pop
-  if (stream_path(name, p->path, sizeof p->path)) goto fail;
-  if ((status = claim_name(p->path, service)) != SIBERIA_OK) { p->path[0] = 0; goto fail; }
+  if (siberia__entry_path("siberia", name, p->path, sizeof p->path)) goto fail;
+  if ((status = siberia__claim_name(p->path, service)) != SIBERIA_OK) { p->path[0] = 0; goto fail; }
   p->queue = dispatch_queue_create("siberia.publisher", DISPATCH_QUEUE_SERIAL);
   p->cancelled = dispatch_semaphore_create(0);
   p->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, p->service, 0, p->queue);
@@ -441,12 +443,12 @@ static void subscriber_messages(void *ctx) {
 }
 
 int siberia_subscriber_connect(const char *name, siberia_subscriber **out) {
-  if (!out || !valid_name(name)) return SIBERIA_ERR_ARGUMENT;
+  if (!out || !siberia__valid_name(name)) return SIBERIA_ERR_ARGUMENT;
   char path[1024], service[128];
   int pid, status = SIBERIA_ERR_SYSTEM;
   mach_port_t task = mach_task_self(), reply = MACH_PORT_NULL, memory = MACH_PORT_NULL, previous = MACH_PORT_NULL;
-  if (stream_path(name, path, sizeof path)) return SIBERIA_ERR_SYSTEM;
-  if (read_entry(path, &pid, service, sizeof service) || !pid_alive(pid)) return SIBERIA_ERR_NOT_FOUND;
+  if (siberia__entry_path("siberia", name, path, sizeof path)) return SIBERIA_ERR_SYSTEM;
+  if (siberia__read_entry(path, &pid, service, sizeof service) || !siberia__pid_alive(pid)) return SIBERIA_ERR_NOT_FOUND;
   siberia_subscriber *s = calloc(1, sizeof *s);
   if (!s) return SIBERIA_ERR_SYSTEM;
   if (bootstrap_look_up(bootstrap_port, service, &s->service) != KERN_SUCCESS) { status = SIBERIA_ERR_NOT_FOUND; goto fail; }

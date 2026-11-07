@@ -88,6 +88,16 @@ make test
 tools/bench.sh shared
 ```
 
+`make test` also runs the CV tests, both race builds of them, and the OSC bridge end to end. To try CVs by hand:
+
+```bash
+build/cv pub "CV demo"
+```
+
+```bash
+build/cv watch "CV demo"
+```
+
 To test the Electron binding under plain Node:
 
 ```bash
@@ -98,9 +108,10 @@ make test-binding
 
 - [`include/siberia.h`](include/siberia.h): the public API.
 - [`src/siberia.c`](src/siberia.c): the core library.
+- [`include/siberia_cv.h`](include/siberia_cv.h), [`src/siberia_cv.c`](src/siberia_cv.c): CVs, named control values shared between apps. Design and results: [`docs/cv.md`](docs/cv.md).
 - [`bindings/electron/`](bindings/electron/README.md): the Electron binding.
 - [`test/`](test/): the multi-process tests.
-- [`tools/`](tools/): the Metal benchmark, and a pattern tool that checks streams from outside.
+- [`tools/`](tools/): the Metal benchmark, a pattern tool that checks streams from outside, the `cv` tool for CV banks, and `cv-osc`, the OSC bridge.
 - [`docs/protocol.md`](docs/protocol.md): the draft protocol.
 - [`experiments/electron-test/`](experiments/electron-test/): the Electron test. It needs its own Node in `.tools` and is set up by hand.
 
