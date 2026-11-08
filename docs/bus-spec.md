@@ -43,7 +43,14 @@ Every message starts with a 32-byte header.
 | 32 | `length` | payload | Layout per type |
 | 32 + `length` | 16 | tag | Only with `AUTH`; see Security |
 
-A whole message is at most **1200 bytes**, so it fits one UDP datagram on any LAN without IP fragmentation. Payloads that could be larger (parameter descriptions) are split into pages.
+A whole message is at most **1200 bytes**, so it fits one UDP datagram on any LAN without IP fragmentation. The 1200 counts everything: header, payload and, when present, the tag. So the payload may be at most:
+
+| Bus key | Payload limit | Why |
+|---|---|---|
+| None | **1168 bytes** | 1200 − 32 header |
+| Set | **1152 bytes** | 1200 − 32 header − 16 tag |
+
+Every "fits in one message" count in this spec gives both figures. A sender always checks against the limit for its own key setting; a library may simply use 1152 everywhere. Payloads that could be larger (parameter descriptions) are split into pages.
 
 ### Message types
 
@@ -78,7 +85,7 @@ Tools (`bus dump`, `bus send`, logs, tests) show and accept messages as one JSON
 ```json
 {"v":"1.0","type":"CLOCK","flags":[],"from":"1122334455667788","seq":1234,"t":1000000000000,
  "tempo":128.0,"beat":64.5,"anchor_ns":1000000000000,"timeline":3,"beats_per_bar":4,
- "playing":true,"master":true,"source":"prolink","rank":3,"source_name":"CDJ-2",
+ "playing":true,"master":true,"source":"prolink","rank":3,"pin_seq":0,"source_name":"CDJ-2",
  "_bar":16,"_beat_in_bar":0,"_phase":0.5}
 ```
 
@@ -164,7 +171,8 @@ The answer is the normal state message, sent the usual way. Answers to the same 
 | 29 | 1 | `flags` | Bit 0 playing, bit 1 master, bit 2 candidate, bit 3 pinned by the user |
 | 30 | 1 | `source` | 0 internal, 1 Ableton Link, 2 Pro DJ Link (CDJ), 3 MIDI clock, 4 OSC, 5 audio beat tracking, 6 DJ software, 255 other |
 | 31 | 1 | `rank` | Election rank, below |
-| 32 | str | `source_name` | `CDJ-2`, `Live`, `Rekordbox`, or empty |
+| 32 | 4 | `pin_seq` | `u32`. 0 when not pinned. When the user pins this peer, it sets `pin_seq` to one more than the highest `pin_seq` it has heard on the bus; see Choosing the master |
+| 36 | str | `source_name` | `CDJ-2`, `Live`, `Rekordbox`, or empty |
 
 Bar, beat in bar and phase are derived, not sent, so they can never disagree:
 
@@ -190,7 +198,7 @@ Every peer with `clock_rank` above 0 is a candidate. Ranks:
 
 The master is the candidate that is best by these rules, in order:
 
-1. **Pinned** beats unpinned. The user pins a master in any app's clock menu; that app sends `pinned`. If two are pinned, the later pin wins and the other app clears its pin when it sees it.
+1. **Pinned** beats unpinned. The user pins a master in any app's clock menu; that app sends `pinned` and a new `pin_seq`. If two are pinned, the higher `pin_seq` wins (compared as plain `u32`; ties, which only happen when two users pin within one `CLOCK` interval, go to the lower sender id), and the loser clears its pin and its `pin_seq` when it sees that. Every peer sees the same two numbers, so all agree without a pin time.
 2. **Higher rank.**
 3. **Playing** beats stopped.
 4. **The current master stays** if still equal on 1–3, so the bus never flips between equals.
@@ -254,7 +262,7 @@ Entry:
 | str | `unit` | `Hz`, `%`, empty |
 | 1 | `options` | Enum only: number of option labels that follow, each a string; 0 otherwise |
 
-Pages are filled up to the 1200-byte limit. A receiver keeps a generation only once it has every page; a page from a newer generation discards the half-collected one.
+Pages are filled up to the payload limit (1168 bytes, or 1152 with a bus key; see Envelope). An entry without options is at most 241 bytes (16 fixed, then `key` 1 + 47, `label` 1 + 47, `group` 1 + 63, `unit` 1 + 63 and the `options` byte), so every entry fits a page on its own; an enum with too many options to fit is a publisher bug and is sent without its option labels. A receiver keeps a generation only once it has every page; a page from a newer generation discards the half-collected one.
 
 ### PARAM_VALUES `0x0302`
 
@@ -264,7 +272,7 @@ Pages are filled up to the 1200-byte limit. A receiver keeps a generation only o
 | 4 | 2 | `count` | |
 | 6 | 6 × `count` | pairs | `index` `u16`, `value` `f32` |
 
-A publisher sends only the parameters someone subscribes to, at the highest rate asked for, and only those that changed since its last send, plus all of them once a second. Up to 193 values fit one message; more are split, each message independent.
+A publisher sends only the parameters someone subscribes to, at the highest rate asked for, and only those that changed since its last send, plus all of them once a second. Up to 193 values fit one message (6 + 6 × 193 = 1164 ≤ 1168), or 191 with a bus key (6 + 6 × 191 = 1152); more are split, each message independent.
 
 ### PARAM_SET `0x0303`
 
@@ -339,10 +347,10 @@ Feeds are analysis results one app shares with others. All are state, newest win
 | 9 | 1 | `w` | |
 | 10 | 1 | `h` | 1 for palette and strip |
 | 11 | 1 | `format` | 0 sRGB 8-bit, entry 4 bytes `r g b weight`; 1 linear Rec. 709 16-bit, entry 8 bytes `r g b weight` as `u16` |
-| 12 | str | `feed` | Which output: `main`, `stream:VRS 2` |
+| 12 | str | `feed` | Which output: `main`, `stream:VRS 2`. At most **31 bytes** here (not the usual 63) |
 | … | entries | | `w × h` entries |
 
-The limit allows 288 entries in 8-bit or 144 in 16-bit, so a 16 × 9 grid fits in either. `weight` is the share of the frame (palette) or the zone's brightness confidence; receivers that don't need it ignore it.
+`w × h` may be at most **256 entries in 8-bit** or **128 in 16-bit**. These caps hold in the worst case, with a 31-byte `feed` and a bus key: 12 fixed + 1 + 31 + 256 × 4 (or 128 × 8) = 1068 bytes, under the 1152 limit. So a 16 × 9 grid (144) or 16 × 16 fits in 8-bit; in 16-bit use up to 16 × 8 or 12 × 9. Receivers drop a `COLOURS` over these caps as malformed, so no sender has to work out the exact remaining bytes. `weight` is the share of the frame (palette) or the zone's brightness confidence; receivers that don't need it ignore it.
 
 ### LEVELS `0x0502`
 
@@ -367,7 +375,7 @@ The limit allows 288 entries in 8-bit or 144 in 16-bit, so a 16 × 9 grid fits i
 | 21 | 1 | reserved | |
 | 22 | str | `feed` | |
 
-Onsets are too time-critical to wait for a retry, so each is sent twice, 2 ms apart, with the same `seq`. Receivers drop the duplicate. Because `onset_ns` is in the message, a receiver can place the hit exactly even when the packet is late, and drop it if it is older than its own output latency allows.
+Onsets are too time-critical to wait for a retry, so each is sent twice, 2 ms apart, with the same `seq`; the second copy sets `RESEND`. Receivers handle whichever copy arrives first and drop the other by `(sender, seq)`, whether or not `RESEND` is set. Because `onset_ns` is in the message, a receiver can place the hit exactly even when the packet is late, and drop it if it is older than its own output latency allows.
 
 ### DECK `0x0504`
 
@@ -443,12 +451,19 @@ Shared memory doesn't lose or reorder within a ring, but the rules are the same 
 The bus is for a show network the owner controls, not the internet.
 
 - **LAN only by default.** TTL 1 and the organisation-local multicast range. Peers drop any packet whose source address isn't private (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) or loopback, and never send to anything else. Nothing in the protocol routes, relays or tunnels.
-- **Optional shared key.** When the user sets a bus key (the same passphrase in every app), each peer derives a 32-byte key with HKDF-SHA256 (salt `siberia-bus-1`), sets `AUTH` on every message, and appends the first 16 bytes of HMAC-SHA256 over the header and payload. With a key set, a peer drops every message without a valid tag. Replays are refused by the `(sender, seq)` window: messages older than the newest seen from that sender by more than 64 are dropped, and events are deduplicated as above. The key protects against stray or hostile senders; it doesn't hide content, which is not a goal. Shared memory needs no key: only the same user's processes can connect.
+- **Optional shared key.** When the user sets a bus key (the same passphrase in every app), each peer derives a 32-byte key with HKDF-SHA256 (salt `siberia-bus-1`), sets `AUTH` on every message, and appends the first 16 bytes of HMAC-SHA256 over the header and payload. With a key set, a peer drops every message without a valid tag. The 1200-byte limit includes the tag (see Envelope). The key protects against stray or hostile senders; it doesn't hide content, which is not a goal. Shared memory needs no key: only the same user's processes can connect.
+- **Replay, with a key.** A valid tag only proves the message was once made by a keyholder, not that it is new. Sender ids are random per launch, so a message captured in an earlier session comes from a sender id nobody has seen yet, and a window per sender can't catch it. So with a key, every UDP peer is **unverified** until it has answered a challenge:
+  1. On first hearing a sender (any message), the receiver sends it a `TIME_PING`. Its `t1` is the receiver's own current time, so it is fresh and unknown in advance.
+  2. The sender is **verified** when a `TIME_PONG` from that sender id arrives with a valid tag, the same `t1` as a ping still outstanding, and an `rtt` under 1 s. A recording can't produce this: the tag covers `t1`, and the old sender isn't there to answer. This is also the first time-sync sample. Peers with the same `host_id` do this once too, although their offset is zero.
+  3. From an unverified sender, a receiver handles only `HELLO`, `PRESENCE`, `BYE`, `TIME_PING` and `TIME_PONG`, and shows the peer as "connecting" at most. Everything else is dropped: no cue, set, subscription, feed or `CLOCK` (so a replayed `CLOCK` can't win an election). A peer still unverified after 5 s is forgotten until it is heard again.
+  4. From a verified sender, a message is dropped if its `time_ns`, converted with the measured offset, is more than 2 s away from the receiver's now, or if its `seq` is older than the newest seen from that sender by more than 64. Events are also deduplicated by `(sender, seq)` as above. So a message replayed within the same session is either a duplicate, too old by `seq`, or too old by time.
+
+  Without a key there is no freshness check: anyone on the LAN can send anything anyway. Shared memory needs neither, as above.
 - **No remote code paths.** No message carries code, scripts, expressions, file paths, URLs or shell commands, and no receiver may interpret a string as one. Keys are looked up in the receiver's own tables; an unknown key gets `ACK` status 2 and nothing else. Receivers check every length against the message and the limits above before reading, and drop malformed messages (`ACK` status 5 if one was asked for). Each app lets the user turn off remote cues and remote parameter sets.
 
 ## Versioning and compatibility
 
-- **Major** (`major` byte) changes only when old readers would misread new messages. A peer reads only messages with its own major. It still shows peers with another major, from the fixed first 32 bytes of their `HELLO`, as "incompatible version", so the user knows why they don't connect.
+- **Major** (`major` byte) changes only when old readers would misread new messages. A peer reads only messages with its own major. It still shows peers with another major as "incompatible version", so the user knows why they don't connect. To make that possible, a few things are **frozen across all majors**: the envelope's first 12 bytes (`magic`, `major`, `minor`, `type`, `flags`, `length`) and `sender` at 12, the `HELLO` and `PRESENCE` type codes `0x0101` and `0x0103`, and the start of their payload up to and including `name` (`host_id`, `pid`, `unicast_port`, `state`, reserved, `app`, `name`). So a peer can show "VRS 2 (vrs), bus 2.x: incompatible version" from any future `HELLO`. Nothing else of another major is read, and with a key its tag is not checked, so it is display only and changes nothing.
 - **Minor** changes are additive and need no coordination:
   - new message types (receivers ignore types they don't know; `CAPABILITIES` lists what each peer handles, so a sender can tell who can't);
   - new fields appended at the end of a payload (receivers ignore bytes past what they know, and take documented defaults for fields missing from a shorter payload);
@@ -461,10 +476,10 @@ The bus is for a show network the owner controls, not the internet.
 
 ### A CLOCK message
 
-The Pro DJ Link bridge, sender `1122334455667788`, says: master, playing, 128 BPM, beat 64.5 (bar 16, beat 1, halfway to beat 2) at 1000 s, timeline 3, from `CDJ-2`. 70 bytes:
+The Pro DJ Link bridge, sender `1122334455667788`, says: master, playing, 128 BPM, beat 64.5 (bar 16, beat 1, halfway to beat 2) at 1000 s, timeline 3, not pinned, from `CDJ-2`. 74 bytes:
 
 ```
-53 42 55 53  01 00  01 02  00 00  26 00          SBUS, v1.0, CLOCK, no flags, 38-byte payload
+53 42 55 53  01 00  01 02  00 00  2a 00          SBUS, v1.0, CLOCK, no flags, 42-byte payload
 88 77 66 55 44 33 22 11                          sender
 d2 04 00 00                                      seq 1234
 00 10 a5 d4 e8 00 00 00                          time_ns 1 000 000 000 000
@@ -473,6 +488,7 @@ d2 04 00 00                                      seq 1234
 00 10 a5 d4 e8 00 00 00                          anchor_ns
 03 00 00 00                                      timeline 3
 04  03  02  03                                   4 beats per bar, playing+master, Pro DJ Link, rank 3
+00 00 00 00                                      pin_seq 0
 05 43 44 4a 2d 32                                "CDJ-2"
 ```
 
@@ -480,12 +496,14 @@ Its JSON form is the one shown under JSON debug form.
 
 ### A SCENE_GO and its ACK
 
+This is use case 3 below, on the same clock as the CLOCK example (all three peers on one Mac, so they share one clock). At 128 BPM a beat is 0.46875 s. Lights sends at beat 66.9, which is 1000 + 2.4 × 0.46875 = 1001.125 s; beat 68.0 falls at 1000 + 3.5 × 0.46875 = 1001.640625 s. The first send is lost, the resend at 1001.145 s arrives, and VRS acks it 1 ms later, at 1001.146 s, so the fire is 0.49 s away. The `ACK` names the original `seq`, as a resend keeps it.
+
 ```json
-{"v":"1.0","type":"SCENE_GO","flags":["ACK_REQ"],"from":"a1b2c3d4e5f60718","seq":88,"t":1000250000000,
+{"v":"1.0","type":"SCENE_GO","flags":["ACK_REQ"],"from":"a1b2c3d4e5f60718","seq":88,"t":1001125000000,
  "target":"0f0e0d0c0b0a0908","at_beat":68.0,"at_ns":0,"timeline":3,"fade_ms":2000,
  "quantise":"next_bar","quantise_n":1,"curve":"ease","action":"go","key":"drop","target_app":""}
-{"v":"1.0","type":"ACK","flags":["UNICAST"],"from":"0f0e0d0c0b0a0908","seq":5120,"t":1000251000000,
- "acked_seq":88,"acked_type":"SCENE_GO","status":"accepted","detail":"fires in 1.53 s"}
+{"v":"1.0","type":"ACK","flags":["UNICAST"],"from":"0f0e0d0c0b0a0908","seq":5120,"t":1001146000000,
+ "acked_seq":88,"acked_type":"SCENE_GO","status":"accepted","detail":"fires in 0.49 s"}
 ```
 
 ## Use cases
@@ -503,7 +521,7 @@ Covered by: `COLOURS` layout and `frame_ns`, latest-wins ordering, time conversi
 
 1. The Pro DJ Link bridge hears the CDJs, follows the tempo master deck and publishes `CLOCK` at rank 3, `source` Pro DJ Link, with `anchor_ns` moved back by its measured input delay. VRS and Lights are rank 1; the bridge wins the election by rank. If VRS had been master on its internal clock, it hands over at its next bar line and everyone takes the bridge's new `timeline` as a jump.
 2. On another Mac, Lights pings the bridge and holds an offset good to well under a millisecond on a quiet wired LAN.
-3. VRS's output latency is 33 ms (two 60 Hz frames through the display chain); Lights' is 12 ms (one 44 Hz DMX frame and the fixture). Each renders `beat_local(now + its latency)`. A strobe on every beat fires in VRS 33 ms before the beat and in Lights 12 ms before it, so both flash on the beat.
+3. VRS's output latency is 33 ms (two 60 Hz frames through the display chain); Lights' is 30 ms (one 44 Hz DMX frame, about 23 ms, plus about 7 ms for the fixture to respond). Each renders `beat_local(now + its latency)`. A strobe on every beat fires in VRS 33 ms before the beat and in Lights 30 ms before it, so both flash on the beat.
 4. The DJ nudges the pitch: the next anchors carry a new tempo, followers slew by under 2% of a beat per beat, and the strobes stay together without a visible jump. The DJ loads a new track on the master deck: the bridge raises `timeline`, both apps jump on it.
 5. If a few `CLOCK` packets are lost, both keep extrapolating from the last anchor; there's no accumulated drift to catch up, because the next anchor is absolute.
 
