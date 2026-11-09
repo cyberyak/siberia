@@ -1,7 +1,7 @@
 CC = clang
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -Iinclude
 FRAMEWORKS = -framework CoreFoundation -framework IOSurface
-all: build/libsiberia.a build/test_siberia build/test_cv build/test_deck build/bench build/pattern build/cv build/cv-osc
+all: build/libsiberia.a build/test_siberia build/test_cv build/test_deck build/test_stagelinq build/bench build/pattern build/cv build/cv-osc
 build:
 	mkdir -p build
 build/siberia.o: src/siberia.c include/siberia.h src/internal.h | build
@@ -10,7 +10,9 @@ build/siberia_cv.o: src/siberia_cv.c include/siberia_cv.h include/siberia.h src/
 	$(CC) $(CFLAGS) -c $< -o $@
 build/siberia_deck.o: src/siberia_deck.c include/siberia_deck.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
-build/libsiberia.a: build/siberia.o build/siberia_cv.o build/siberia_deck.o
+build/siberia_stagelinq.o: src/siberia_stagelinq.c include/siberia_stagelinq.h include/siberia_deck.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/libsiberia.a: build/siberia.o build/siberia_cv.o build/siberia_deck.o build/siberia_stagelinq.o
 	libtool -static -o $@ $^
 build/test_siberia: test/test_siberia.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -o $@
@@ -24,6 +26,8 @@ build/test_cv: test/test_cv.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -o $@
 build/test_deck: test/test_deck.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -lm -o $@
+build/test_stagelinq: test/test_stagelinq.c build/libsiberia.a
+	$(CC) $(CFLAGS) $< build/libsiberia.a -lm -o $@
 build/test_cv_yield: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
 build/test_cv_broken: $(CV_SOURCES) | build
@@ -34,6 +38,7 @@ test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_b
 	build/test_broken expect-tears
 	build/test_cv
 	build/test_deck
+	build/test_stagelinq
 	build/test_cv_yield stress
 	build/test_cv_broken expect-tears
 	test/test_cv_osc.sh
