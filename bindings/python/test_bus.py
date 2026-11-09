@@ -1,0 +1,51 @@
+"""Python binding test: a Python master process and a Python follower/controller over loopback multicast.
+Run via `make test-bus` (needs build/libsiberia_bus.dylib)."""
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from siberia_bus import Bus, ROLE_CLOCK_SOURCE, ROLE_CUE_RECEIVER, ROLE_PARAM_PUBLISHER, ROLE_CLOCK_FOLLOWER, ROLE_CUE_SENDER, ROLE_PARAM_CONTROLLER
+
+PORT = 47950 + os.getpid() % 40
+
+
+def master():
+    b = Bus("pymaster", "Py master", "t", port=PORT, clock_rank=2,
+            roles=ROLE_CLOCK_SOURCE | ROLE_CUE_RECEIVER | ROLE_PARAM_PUBLISHER)
+    b.param_add("level", writable=True)
+    b.clock_set(120.0, 0.0, True, True)
+    end = time.time() + 12
+    while time.time() < end:
+        for _ in b.events(20):
+            pass
+    b.close()
+
+
+def follower():
+    child = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "master"])
+    try:
+        b = Bus("pyfollower", "Py follower", "t", port=PORT,
+                roles=ROLE_CLOCK_FOLLOWER | ROLE_CUE_SENDER | ROLE_PARAM_CONTROLLER)
+        peer = None
+        end = time.time() + 6
+        while time.time() < end and not peer:
+            list(b.events(50))
+            peer = next((p for p in b.peers() if p["app"] == "pymaster"), None)
+        assert peer, "discovery of the python master"
+        time.sleep(2)
+        beat = b.beat()
+        assert beat and beat["have"] and abs(beat["tempo"] - 120.0) < 0.01, beat
+        b.param_set(peer["sender_id"], "level", 0.5, 0, True)
+        b.cue_go("go", peer["sender_id"])
+        list(b.events(300))
+        b.close()
+        print("python binding test passed")
+    finally:
+        child.terminate()
+        child.wait()
+
+
+if __name__ == "__main__":
+    master() if len(sys.argv) > 1 and sys.argv[1] == "master" else follower()
