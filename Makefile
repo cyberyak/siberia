@@ -47,3 +47,26 @@ test-binding:
 	experiments/electron-test/build.sh
 	$(NODE) bindings/electron/test.js experiments/electron-test/build/addon.node
 .PHONY: test-binding
+# Siberia Bus (docs/bus-spec.md): library, monitor, shared lib for the bindings, tests.
+build/siberia_bus.o: src/siberia_bus.c include/siberia_bus.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/libsiberia_bus.a: build/siberia_bus.o
+	libtool -static -o $@ $^
+build/libsiberia_bus.dylib: src/siberia_bus.c include/siberia_bus.h | build
+	$(CC) $(CFLAGS) -dynamiclib -fPIC src/siberia_bus.c -o $@
+build/bus-monitor: tools/bus_monitor.c build/libsiberia_bus.a
+	$(CC) $(CFLAGS) tools/bus_monitor.c build/libsiberia_bus.a -o $@
+build/test_bus: test/test_bus.c build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_bus.c build/libsiberia_bus.a -o $@
+# Loopback multicast; BUS_CLOCK_SECONDS=600 runs the full 10 minute clock check.
+BUS_CLOCK_SECONDS ?= 20
+test-bus: build/test_bus build/bus-monitor build/libsiberia_bus.dylib
+	build/test_bus $(BUS_CLOCK_SECONDS)
+	python3 bindings/python/test_bus.py
+test-bus-node: build/libsiberia_bus.a
+	$(MAKE) -s build/siberia_bus_node.node
+	node bindings/node/test.js build/siberia_bus_node.node
+NODE_INCLUDE ?= $(shell dirname $$(dirname $$(command -v node)))/include/node
+build/siberia_bus_node.node: bindings/node/siberia_bus_node.c build/libsiberia_bus.a
+	$(CC) -std=c11 -O2 -Wall -Wextra -Iinclude -I$(NODE_INCLUDE) -bundle -undefined dynamic_lookup bindings/node/siberia_bus_node.c build/libsiberia_bus.a -o $@
+.PHONY: test-bus test-bus-node
