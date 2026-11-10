@@ -64,6 +64,7 @@ Every "fits in one message" count in this spec gives both figures. A sender alwa
 | `0x0106` | `TIME_PONG` | Session | Unicast reply |
 | `0x0107` | `ACK` | Session | Unicast reply to `ACK_REQ` |
 | `0x0108` | `QUERY` | Session | Asks a peer to resend a state message |
+| `0x0109` | `PORTS` | State | After `HELLO`, on change (within 100 ms), on `QUERY` |
 | `0x0201` | `CLOCK` | State | Master 20 Hz, candidates 2 Hz, plus at once on any change |
 | `0x0301` | `PARAM_DESCRIBE` | State | On change, on `QUERY` |
 | `0x0302` | `PARAM_VALUES` | State | While someone subscribes, up to the asked rate |
@@ -153,9 +154,73 @@ An `ACK` is sent unicast to the sender's `unicast_port`, or into its ring on sha
 | Offset | Size | Field | Notes |
 |---|---|---|---|
 | 0 | 8 | `target` | Who should answer; 0 everyone |
-| 8 | 2 | `type` | `CAPABILITIES`, `PARAM_DESCRIBE`, `CLOCK` or `DECK` |
+| 8 | 2 | `type` | `CAPABILITIES`, `PORTS`, `PARAM_DESCRIBE`, `CLOCK` or `DECK` |
 
 The answer is the normal state message, sent the usual way. Answers to the same query within 100 ms are merged into one.
+
+### PORTS `0x0109`
+
+`CAPABILITIES` says what a peer *can* do; `PORTS` says what it is reading and writing right now: the video streams and CV banks it publishes and subscribes to, the bus parameters it controls, the displays, DMX universes, audio, MIDI, OSC and camera devices it has open. Studio's connections map draws it, and Studio's mapper lists every `out` entry as a source and every `in` entry as a destination, so one description serves both. It replaces the CV "status bank" that Studio once planned for the same job.
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | `generation` | Changes whenever the list or any entry's status changes |
+| 4 | 1 | `page` | 0-based |
+| 5 | 1 | `pages` | Total pages for this generation |
+| 6 | 2 | `count` | Entries on this page |
+| 8 | str | `state` | One line about the peer as a whole, for the map's label: the patch or show name and the current cue, `Night set · cue 12`. The same string on every page, so any page is readable alone |
+| … | … | entries | `count` entries, below |
+
+Entry:
+
+| Size | Field | Notes |
+|---|---|---|
+| 1 | `direction` | 0 `in` (the peer reads it), 1 `out` (the peer produces it) |
+| 1 | `kind` | 0 `other`, 1 `stream`, 2 `bank`, 3 `param`, 4 `display`, 5 `universe`, 6 `audio`, 7 `midi`, 8 `osc`, 9 `camera`. A receiver treats a value it doesn't know as `other` and keeps the entry |
+| 1 | `status` | 0 `live`, 1 `stale`, 2 `missing` |
+| 1 | reserved | |
+| str | `name` | What the port is called, per kind below |
+| str | `project` | Project of the Siberia source this port belongs to, as for CV banks; empty for devices |
+| str | `tag` | Window tag of that source; usually empty |
+
+What the strings mean, per kind:
+
+| Kind | `name` | `project`, `tag` | Example |
+|---|---|---|---|
+| `stream` | The Siberia Video stream's name | Its publisher's, so an `in` entry on VRS and an `out` entry on Videomancer with the same three strings are the same stream | `main`, `Night set`, `` |
+| `bank` | The CV bank's name | Its publisher's | `VRS 2`, `Night set`, `` |
+| `param` | The parameter key | Its publisher's | `rack1/scroll1.speed`, `Night set`, `Left wall` |
+| `display` | The display or output window, as the OS names it | Empty | `LG UltraFine 2` |
+| `universe` | The DMX universe, `sACN 1`, `Art-Net 0.0.1`, `Enttec 1` | Empty | `sACN 1` |
+| `audio` | The audio device and channel, `Scarlett 2i2 · 1-2` | Empty | `Scarlett 2i2 · 1-2` |
+| `midi` | The MIDI port's name | Empty | `APC40 mkII` |
+| `osc` | The endpoint, `udp:9000` for a listener, `udp:192.168.1.20:8000` for a destination | Empty | `udp:9000` |
+| `camera` | The capture device's name | Empty | `FaceTime HD Camera` |
+
+A port's identity is `(direction, kind, name, project, tag)`, and a peer lists each one once. Two peers' entries describe **one connection** when a peer's `in` entry and another peer's `out` entry have the same `(kind, name, project, tag)`; that is how `bus-monitor` and Studio's map show who reads whose stream, without either side naming the other's sender id. Device entries (`display` and the rest) have no matching peer: they are the suite's edges, drawn as such.
+
+`status` is what the peer itself sees. For an `in` entry: `live` means data is arriving (a frame or CV within the last 2 s, a MIDI port open); `stale` means it was arriving and has stopped; `missing` means the peer wants it and can't find it (a mapping to a project that isn't open, an unplugged controller). For an `out` entry: `live` means it is being produced; `stale` means it exists but hasn't been written in 2 s (a paused source); `missing` means it is configured but can't be opened (a display that was unplugged, a universe whose interface is gone). A status change is a list change: it bumps `generation` and is sent like any other, so the map and the monitor see a dropped stream within a second.
+
+Sending:
+
+- After `HELLO`, with `CAPABILITIES`, and again on every change, at most once per 100 ms (changes within the window are merged into one new generation). A peer with nothing to describe sends one page with `count` 0 and its `state`.
+- On `QUERY` for `PORTS`, every page.
+- Not periodically. A late joiner learns everyone's ports from the `PRESENCE` answers to its `HELLO`: a peer that answers a newcomer's `HELLO` sends its `PORTS` after its `PRESENCE`. A peer that misses pages sends `QUERY`, as for `PARAM_DESCRIBE`.
+
+Pages are filled up to the payload limit (1168 bytes, or 1152 with a bus key). The header is at most 72 bytes (8 fixed, `state` 1 + 63) and an entry at most 196 (4 fixed, three strings of 1 + 63), so at least 5 entries fit a page even at the limits, and about 30 with ordinary names. Receivers collect pages by `generation` exactly as for `PARAM_DESCRIBE`: a generation counts only once every page is in, and a page from a newer generation discards the half-collected one.
+
+JSON form, one entry on Lights that reads VRS's stream and writes a universe:
+
+```json
+{"v":"1.0","type":"PORTS","flags":[],"from":"0f0e0d0c0b0a0908","seq":41,"t":1000500000000,
+ "generation":7,"page":0,"pages":1,"state":"Night set · cue 12",
+ "ports":[
+  {"direction":"in","kind":"stream","name":"main","project":"Night set","tag":"","status":"live"},
+  {"direction":"in","kind":"midi","name":"APC40 mkII","project":"","tag":"","status":"missing"},
+  {"direction":"out","kind":"universe","name":"sACN 1","project":"","tag":"","status":"live"}]}
+```
+
+`count` is not in the JSON form; it is the length of `ports`. A `kind` byte the library doesn't know is written in JSON as its number (`"kind":23`) and read back as that byte, so the round trip stays exact; the decoded entry reports it as `other`. The library's tests encode and decode an entry of every kind, plus one unknown kind.
 
 ## Clock
 
@@ -437,7 +502,7 @@ Peers on one Mac talk through shared memory and Mach, reusing Siberia's setup so
 | Part | Size | Contents |
 |---|---|---|
 | Header | 128 B | `magic` `SBUSSHM1`, `version`, `closed`, `sender`, `host_id`, pid, name |
-| State slots | 32 × 2 KB | One per state message the peer publishes (its `CLOCK`, `CAPABILITIES`, each `COLOURS` feed, …). Each slot: a `u32` generation, made odd during a write and even after, as a CV catalogue; then `length` and the encoded message |
+| State slots | 32 × 2 KB | One per state message the peer publishes (its `CLOCK`, `CAPABILITIES`, each page of `PORTS`, each `COLOURS` feed, …). Each slot: a `u32` generation, made odd during a write and even after, as a CV catalogue; then `length` and the encoded message |
 | Event rings | 8 × 16 KB | One single-producer, single-consumer ring per connected reader, holding whole encoded messages for that reader: cues, sets, acks, onsets |
 | Readers | 8 × 128 B | One per reader, own cache line: sender id, ring read position, which state slots it wants |
 
@@ -459,7 +524,7 @@ The bytes in slots and rings are the same messages as on UDP, so a bridge forwar
 | Kind | Messages | Order | Loss |
 |---|---|---|---|
 | Latest wins | `CLOCK`, `PRESENCE`, `CAPABILITIES`, `PARAM_VALUES`, `COLOURS`, `LEVELS`, `DECK` | Receiver keeps the newest `seq` per (sender, type, feed or key) and drops anything older | Ignored: the next one replaces it. `CLOCK` is re-anchored, so a gap costs nothing |
-| Paged state | `PARAM_DESCRIBE` | By `generation` and `page` | Missing pages after 500 ms: `QUERY` |
+| Paged state | `PORTS`, `PARAM_DESCRIBE` | By `generation` and `page` | Missing pages after 500 ms: `QUERY` |
 | Lease | `PARAM_SUBSCRIBE` | Newest wins | Renewed every 2 s, lapses at 5 s, so two losses in a row are fine |
 | Newest-wins events | `PARAM_SET` (continuous) | Newest `seq` per (sender, key) wins | Ignored: the user's next move resends |
 | Acknowledged events | `CUE_GO`, `SCENE_GO`, `PARAM_SET` (discrete) | Applied in arrival order; timing comes from `at_beat`/`at_ns`, not order | Resent until `ACK`, deduplicated by `(sender, seq)` |
@@ -532,7 +597,7 @@ This is use case 3 below, on the same clock as the CLOCK example (all three peer
 
 ### 1. VRS drives Lights' colours from video
 
-1. VRS 2 and Lights start, exchange `HELLO` and `CAPABILITIES`: VRS has role "feed publisher", Lights "feed subscriber". On one Mac they connect through shared memory; on two Macs they use multicast.
+1. VRS 2 and Lights start, exchange `HELLO`, `CAPABILITIES` and `PORTS`: VRS has role "feed publisher", Lights "feed subscriber". On one Mac they connect through shared memory; on two Macs they use multicast. Studio's map draws VRS's `out` stream `main` and Lights' `in` entry for it as one line, and Lights' `sACN 1` universe as an edge.
 2. VRS samples its output each frame into a 16 × 1 strip (left to right across the screen) and writes `COLOURS` with `layout` strip, `feed` `main`, and `frame_ns` = the display time of that frame (from the display link, plus VRS's output latency).
 3. Lights maps zone 1 to the left truss and so on. For each DMX frame it uses the newest `COLOURS` whose `frame_ns`, converted to local time, is not later than `now + Lights' output latency`, so the fixtures change colour as the matching picture appears, not before.
 4. A lost or late message just means Lights keeps the previous colours for one frame. Nothing queues.
