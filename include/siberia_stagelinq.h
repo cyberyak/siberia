@@ -13,7 +13,7 @@
 
 #define SLQ_DISCOVERY_PORT 51337
 #define SLQ_MAX_PLAYERS 4
-#define SLQ_SOURCE_CODE 255  // bus-spec has no Denon code yet: "other"
+#define SLQ_SOURCE_CODE 7  // bus-spec `source`: Denon StageLinQ
 
 typedef struct {
     uint8_t token[16];
@@ -60,5 +60,34 @@ void slq_bridge_init(slq_bridge *b);
 void slq_bridge_feed_beat(slq_bridge *b, sbd_model *m, const slq_beatinfo *bi, uint64_t now_ns);
 // A StateMap value. Updates flags and metadata of the deck in the path and publishes it.
 void slq_bridge_feed_state(slq_bridge *b, sbd_model *m, const slq_state *st, uint64_t now_ns);
+
+// ---- Handshake messages, frame dispatch, JSON debug form (src/siberia_stagelinq_io.c) ----
+// Opcodes are from public descriptions and unverified on hardware.
+enum { SLQ_MSG_SERVICE_ANNOUNCE = 0, SLQ_MSG_SERVICES_REQUEST = 2 };
+#define SLQ_STATE_SUBSCRIBE 0x000007d2u
+#define SLQ_BEAT_START 0u
+enum { SLQ_SVC_STATEMAP = 1, SLQ_SVC_BEATINFO = 2 };
+
+typedef struct {
+    char name[32];  // "StateMap", "BeatInfo", ...
+    uint16_t port;
+} slq_service;
+
+// Encoders write one message (no TCP length prefix) and return its size, 0 if `cap` is too small.
+size_t slq_encode_discovery(uint8_t *out, size_t cap, const slq_discovery *d);
+size_t slq_encode_services_request(uint8_t *out, size_t cap, const uint8_t token[16]);
+size_t slq_encode_service_announce(uint8_t *out, size_t cap, const uint8_t token[16], const char *service,
+                                   uint16_t port);
+size_t slq_encode_state_subscribe(uint8_t *out, size_t cap, const char *name);
+size_t slq_encode_beat_start(uint8_t *out, size_t cap);
+int slq_decode_service(const uint8_t *p, size_t len, slq_service *out);
+
+// Decode one TCP payload of a service and feed it. Returns 1 if it was a known message.
+int slq_bridge_feed_frame(slq_bridge *b, sbd_model *m, int service, const uint8_t *p, size_t len,
+                          uint64_t now_ns);
+
+// One-line JSON debug form (docs/bus-spec.md) of a deck and of the suite clock. 1 on success.
+int slq_json_deck(const sbd_deck *d, uint64_t t_ns, char *out, size_t cap);
+int slq_json_clock(const sbd_clock *c, uint64_t t_ns, char *out, size_t cap);
 
 #endif

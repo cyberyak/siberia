@@ -140,9 +140,84 @@ static void test_bridge(void) {
     CHECK(m2.decks[0].anchor_ns == SEC - 20000000ull);
 }
 
+static void test_encode(void) {
+    uint8_t buf[512], tok[16];
+    for (int i = 0; i < 16; i++) tok[i] = (uint8_t)(i + 1);
+    slq_discovery d = {.port = 4242}, back;
+    memcpy(d.token, tok, 16);
+    snprintf(d.device, sizeof d.device, "siberia");
+    snprintf(d.action, sizeof d.action, "DISCOVERER_HOWDY_");
+    snprintf(d.software, sizeof d.software, "sw");
+    snprintf(d.version, sizeof d.version, "1");
+    size_t n = slq_encode_discovery(buf, sizeof buf, &d);
+    CHECK(n > 0 && slq_decode_discovery(buf, n, &back));
+    CHECK(back.port == 4242 && strcmp(back.device, "siberia") == 0 && memcmp(back.token, tok, 16) == 0);
+    CHECK(slq_encode_discovery(buf, 30, &d) == 0);  // does not fit
+
+    n = slq_encode_services_request(buf, sizeof buf, tok);
+    CHECK(n == 20 && buf[3] == 2 && buf[4] == 1);
+    n = slq_encode_service_announce(buf, sizeof buf, tok, "StateMap", 5000);
+    slq_service sv;
+    CHECK(n > 0 && slq_decode_service(buf, n, &sv) && strcmp(sv.name, "StateMap") == 0 && sv.port == 5000);
+    CHECK(!slq_decode_service(buf, n - 1, &sv));  // truncated
+    n = slq_encode_state_subscribe(buf, sizeof buf, "/Engine/Deck1/Play");
+    CHECK(n == 8 + 4 + 2 * 18 + 4 && memcmp(buf, "smaa", 4) == 0);
+    CHECK(slq_encode_beat_start(buf, 4) == 0 && slq_encode_beat_start(buf, 8) == 8);
+}
+
+static int unhex(const char *s, uint8_t *out, size_t cap) {
+    size_t n = 0;
+    for (; s[0] && s[1] && s[0] != '\n'; s += 2) {
+        unsigned v;
+        if (n >= cap || sscanf(s, "%2x", &v) != 1) return -1;
+        out[n++] = (uint8_t)v;
+    }
+    return (int)n;
+}
+
+// The capture is built by test/make_stagelinq_capture.py with struct, not with our encoders.
+static void test_capture(void) {
+    FILE *f = fopen("test/stagelinq_capture.txt", "r");
+    CHECK(f != NULL);
+    if (!f) return;
+    slq_bridge b; sbd_model m;
+    slq_bridge_init(&b); sbd_init(&m);
+    char line[4096];
+    uint8_t buf[2048];
+    unsigned long ms = 0;
+    int fed = 0;
+    const sbd_clock *c = NULL;
+    while (fgets(line, sizeof line, f)) {
+        char kind;
+        int off = 0;
+        if (line[0] == '#' || sscanf(line, "%lu %c %n", &ms, &kind, &off) < 2) continue;
+        int n = unhex(line + off, buf, sizeof buf);
+        CHECK(n > 0);
+        CHECK(slq_bridge_feed_frame(&b, &m, kind == 'S' ? SLQ_SVC_STATEMAP : SLQ_SVC_BEATINFO, buf, (size_t)n, ms * 1000000ull));
+        c = sbd_tick(&m, ms * 1000000ull);
+        fed++;
+    }
+    fclose(f);
+    CHECK(fed == 12);
+    const sbd_deck *d = &m.decks[0];
+    CHECK(d->id == 1 && d->source == SLQ_SOURCE_CODE);
+    CHECK(d->flags == (SBD_PLAYING | SBD_ON_AIR | SBD_MASTER | SBD_LOADED));
+    CHECK(strcmp(d->title, "Test Song") == 0 && strcmp(d->artist, "Test Artist") == 0);
+    CHECK(fabs(sbd_deck_tempo(d) - 120) < 0.01 && fabs(d->beat - 12.0) < 1e-9);
+    CHECK(c && c->source == SBD_SRC_DECK && c->deck == 1 && fabs(c->tempo - 120) < 1.0);
+    char json[1024];
+    CHECK(slq_json_deck(d, 2 * SEC, json, sizeof json) && strstr(json, "\"type\":\"DECK\"") &&
+          strstr(json, "\"title\":\"Test Song\"") && strstr(json, "\"playing\":true"));
+    CHECK(c && slq_json_clock(c, 2 * SEC, json, sizeof json) && strstr(json, "\"type\":\"CLOCK\""));
+    CHECK(!slq_json_deck(d, 0, json, 100));  // too small: refused, not truncated
+    CHECK(!slq_bridge_feed_frame(&b, &m, SLQ_SVC_BEATINFO, buf, 3, 0));  // garbage
+}
+
 int main(void) {
     test_decode();
     test_bridge();
+    test_encode();
+    test_capture();
     if (fails) { printf("%d failed\n", fails); return 1; }
     printf("stagelinq: ok\n");
     return 0;

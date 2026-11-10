@@ -169,7 +169,7 @@ The answer is the normal state message, sent the usual way. Answers to the same 
 | 24 | 4 | `timeline` | `u32`, +1 whenever the beat jumps rather than flows (a new track, a reset, a new master that doesn't continue phase) |
 | 28 | 1 | `beats_per_bar` | Usually 4 |
 | 29 | 1 | `flags` | Bit 0 playing, bit 1 master, bit 2 candidate, bit 3 pinned by the user |
-| 30 | 1 | `source` | 0 internal, 1 Ableton Link, 2 Pro DJ Link (CDJ), 3 MIDI clock, 4 OSC, 5 audio beat tracking, 6 DJ software, 255 other |
+| 30 | 1 | `source` | 0 internal, 1 Ableton Link, 2 Pro DJ Link (CDJ), 3 MIDI clock, 4 OSC, 5 audio beat tracking, 6 DJ software, 7 Denon StageLinQ, 255 other |
 | 31 | 1 | `rank` | Election rank, below |
 | 32 | 4 | `pin_seq` | `u32`. 0 when not pinned. When the user pins this peer, it sets `pin_seq` to one more than the highest `pin_seq` it has heard on the bus; see Choosing the master |
 | 36 | str | `source_name` | `CDJ-2`, `Live`, `Rekordbox`, or empty |
