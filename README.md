@@ -109,6 +109,7 @@ make test-binding
 - [`include/siberia.h`](include/siberia.h): the public API.
 - [`src/siberia.c`](src/siberia.c): the core library.
 - [`include/siberia_cv.h`](include/siberia_cv.h), [`src/siberia_cv.c`](src/siberia_cv.c): CVs, named control values shared between apps. Design and results: [`docs/cv.md`](docs/cv.md).
+- [`include/siberia_audio.h`](include/siberia_audio.h), [`src/siberia_audio.c`](src/siberia_audio.c): audio, float32 blocks in a shared ring, read in order by another process. Design: [`docs/audio.md`](docs/audio.md). Test: [`test/test_audio.c`](test/test_audio.c).
 - [`bindings/electron/`](bindings/electron/README.md): the Electron binding.
 - [`test/`](test/): the multi-process tests.
 - [`tools/`](tools/): the Metal benchmark, a pattern tool that checks streams from outside, the `cv` tool for CV banks, and `cv-osc`, the OSC bridge.
