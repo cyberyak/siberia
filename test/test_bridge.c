@@ -214,7 +214,7 @@ int main(void) {
   float v = -1;
   int ok = 0;
   sbus_param_subscribe(vrs_bus, bridge_id, 30); /* what bus-monitor does */
-  for (int i = 0; i < 400 && !ok; i++) { pump(10); ok = sbus_peer_param(vrs_bus, bridge_id, "osc_in", &v) == 0 && v >= 5; }
+  for (int i = 0; i < 400 && !ok; i++) { if (i % 50 == 0) { n = osc_make(pkt, "/nope", 'f', 0.5); sbr_osc_in(br, pkt, (size_t)n); } pump(10); ok = sbus_peer_param(vrs_bus, bridge_id, "osc_in", &v) == 0 && v >= 5; }
   CHECK(ok, "bridge counters not visible to other peers (osc_in=%g)", (double)v);
 
   /* A target that is not on the bus is counted, not an error. */
