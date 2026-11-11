@@ -780,23 +780,24 @@ static void shm_stop(sbus *b) {
   if (b->ksock >= 0) close(b->ksock);
   b->seg = NULL; b->reg = NULL; b->ksock = -1; b->reg_slot = -1;
 }
+#define SHM_WHY(...) do { if (getenv("SBUS_SHM_DEBUG")) { fprintf(stderr, "sbus shm off: "); fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } } while (0)
 static void shm_start(sbus *b) {
   char path[300]; struct sockaddr_un ka; memset(&ka, 0, sizeof ka);
-  if (!shm_dir(b->shm_dir, sizeof b->shm_dir, b->cfg.port)) return;
+  if (!shm_dir(b->shm_dir, sizeof b->shm_dir, b->cfg.port)) { SHM_WHY("directory %s unusable (%s)", b->shm_dir, strerror(errno)); return; }
   shm_path(path, sizeof path, b->shm_dir, b->id, "k");
-  if (strlen(path) >= sizeof ka.sun_path) return;
+  if (strlen(path) >= sizeof ka.sun_path) { SHM_WHY("socket path too long"); return; }
   ka.sun_family = AF_UNIX; ka.sun_len = (uint8_t)sizeof ka; strcpy(ka.sun_path, path);
   b->ksock = socket(AF_UNIX, SOCK_DGRAM, 0);
   if (b->ksock < 0) return;
   fcntl(b->ksock, F_SETFL, O_NONBLOCK);
   unlink(path);
-  if (bind(b->ksock, (struct sockaddr *)&ka, sizeof ka) < 0) { close(b->ksock); b->ksock = -1; return; }
+  if (bind(b->ksock, (struct sockaddr *)&ka, sizeof ka) < 0) { SHM_WHY("bind %s: %s", path, strerror(errno)); close(b->ksock); b->ksock = -1; return; }
   shm_path(path, sizeof path, b->shm_dir, b->id, "seg");
   b->seg = shm_map(path, sizeof(shm_seg), 1);
   if (b->seg) { b->seg->version = SHM_VERSION; b->seg->id = b->id; atomic_thread_fence(memory_order_seq_cst); b->seg->magic = SHM_MAGIC; }
   b->reg = shm_reg_open(b->shm_dir);
   if (b->seg && b->reg) b->reg_slot = shm_reg_claim(b->reg, b->shm_dir, b->id, (uint32_t)getpid(), b->host_id);
-  if (!b->seg || !b->reg || b->reg_slot < 0) shm_stop(b);
+  if (!b->seg || !b->reg || b->reg_slot < 0) { SHM_WHY("segment %d registry %d slot %d (%s)", b->seg != NULL, b->reg != NULL, b->reg_slot, strerror(errno)); shm_stop(b); }
 }
 
 sbus *sbus_open(const sbus_config *cfg) {

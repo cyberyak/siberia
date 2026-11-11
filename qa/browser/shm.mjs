@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 
 function run(cmd, args) {
   console.log(`$ ${cmd} ${args.join(' ')}`);
-  const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 240000 });
+  const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 240000, env: { ...process.env, SBUS_SHM_DEBUG: '1' } });
   console.log(r.stdout); if (r.stderr) console.log(r.stderr);
   console.log(`exit ${r.status}`);
   return r.status;
