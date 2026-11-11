@@ -45,7 +45,7 @@ build/test_cv_yield: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
 build/test_cv_broken: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD -DSIBERIA_CV_TEST_NO_RECHECK test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
-test: all build/test_bridge build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
+test: all build/test_bridge build/test_djbuild/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
 	build/test_siberia
 	build/test_yield stress
 	build/test_broken expect-tears
@@ -59,6 +59,7 @@ test: all build/test_bridge build/test_yield build/test_broken build/test_cv_yie
 	build/test_cv_broken expect-tears
 	test/test_cv_osc.sh
 	build/test_bridge
+	build/test_dj
 # Just the audio tests, with the yield and broken builds.
 test-audio: build/test_audio build/test_audio_yield build/test_audio_broken
 	build/test_audio
@@ -130,3 +131,14 @@ build/bus-bridge: tools/bus_bridge.c build/siberia_bridge.o build/libsiberia_bus
 test-bridge: build/test_bridge build/bus-bridge
 	build/test_bridge
 .PHONY: test-bridge
+
+# OS2L and MIDI clock bridges (docs/dj-sync.md): logic library, test, tool.
+build/siberia_dj.o: src/siberia_dj.c include/siberia_dj.h include/siberia_bus.h include/siberia_deck.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/test_dj: test/test_dj.c build/siberia_dj.o build/siberia_deck.o build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_dj.c build/siberia_dj.o build/siberia_deck.o build/libsiberia_bus.a -lm -o $@
+build/bus-dj: tools/bus_dj.c build/siberia_dj.o build/siberia_deck.o build/siberia_bridge.o build/libsiberia_bus.a
+	$(CC) $(CFLAGS) -Wno-deprecated-declarations tools/bus_dj.c build/siberia_dj.o build/siberia_deck.o build/siberia_bridge.o build/libsiberia_bus.a -lm -framework CoreMIDI -framework CoreFoundation -o $@
+test-dj: build/test_dj build/bus-dj
+	build/test_dj
+.PHONY: test-dj
