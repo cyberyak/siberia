@@ -90,7 +90,7 @@ typedef union {
 struct siberia_audio_publisher {
   header *h;
   size_t size;
-  uint32_t stride, blocks, frames, channels;
+  uint32_t slots_offset, stride, blocks, frames, channels;
   uint64_t head; /* this thread's copy of h->head */
   uint64_t last_time, late_ns, late; /* previous block's time_ns, the late threshold, late count */
   pthread_mutex_t entry_lock; /* the registry file is rewritten from the app thread and the queue */
@@ -107,7 +107,7 @@ struct siberia_audio_publisher {
 struct siberia_audio_reader {
   header *h;
   size_t size;
-  uint32_t stride, blocks, frames, channels;
+  uint32_t slots_offset, stride, blocks, frames, channels;
   uint64_t cursor; /* the sequence wanted next; 0 before the first read */
   uint64_t skipped; /* pending, reported by the next read */
   uint64_t total_read, total_skipped, total_late, first, last, last_time, late_ns;
@@ -314,6 +314,7 @@ int siberia_audio_create(const char *name, const siberia_audio_format *f, siberi
   p->h->blocks = p->blocks;
   p->h->stride = p->stride;
   p->h->slots_offset = (uint32_t)sizeof(prefix);
+  p->slots_offset = (uint32_t)sizeof(prefix);
   p->late_ns = late_threshold(p->frames, fmt.sample_rate);
   copy_text(p->name, name, sizeof p->name);
   copy_text(p->h->project, name, TEXT);
@@ -367,7 +368,7 @@ void siberia_audio_destroy(siberia_audio_publisher *p) {
 int siberia_audio_write(siberia_audio_publisher *p, const float *frames, uint32_t count, uint64_t time_ns) {
   if (!p || !frames || count != p->frames) return SIBERIA_ERR_ARGUMENT;
   uint64_t n = p->head + 1;
-  slot *s = slot_at(p->h, p->h->slots_offset, p->stride, n, p->blocks);
+  slot *s = slot_at(p->h, p->slots_offset, p->stride, n, p->blocks);
   atomic_store_explicit(&s->seq, 0, memory_order_relaxed);
   atomic_thread_fence(memory_order_release); /* the invalidation is visible before any new sample */
   memcpy(slot_data(s), frames, (size_t)count * p->channels * sizeof(float));
@@ -506,13 +507,13 @@ int siberia_audio_connect(const char *name, siberia_audio_reader **out) {
   mach_port_deallocate(task, in.connected.memory.name);
   if (!r->h) goto fail;
   if (r->h->magic != MAGIC || r->h->version != SIBERIA_AUDIO_VERSION) { status = SIBERIA_ERR_VERSION; goto fail; }
-  r->frames = r->h->frames; r->channels = r->h->channels; r->blocks = r->h->blocks; r->stride = r->h->stride;
+  r->frames = r->h->frames; r->channels = r->h->channels; r->blocks = r->h->blocks; r->stride = r->h->stride; r->slots_offset = r->h->slots_offset;
   /* The header is the publisher's word: hold it to the limits create enforces, so consumers can size buffers from it. */
   if (r->channels < 1 || r->channels > SIBERIA_AUDIO_CHANNELS_MAX || r->frames < SIBERIA_AUDIO_FRAMES_MIN || r->frames > SIBERIA_AUDIO_FRAMES_MAX ||
       r->blocks < SIBERIA_AUDIO_BLOCKS_MIN || r->blocks > SIBERIA_AUDIO_BLOCKS_MAX || r->h->sample_rate < 8000 || r->h->sample_rate > 384000 ||
       r->stride != (uint32_t)((sizeof(slot) + (size_t)r->frames * r->channels * sizeof(float) + CACHE_LINE - 1) / CACHE_LINE * CACHE_LINE) ||
-      r->h->slots_offset != sizeof(prefix)) { status = SIBERIA_ERR_VERSION; goto fail; }
-  if (r->h->slots_offset + (size_t)r->stride * r->blocks > r->size || in.connected.reader < 0 || in.connected.reader >= SIBERIA_AUDIO_READERS_MAX) goto fail;
+      r->slots_offset != sizeof(prefix)) { status = SIBERIA_ERR_VERSION; goto fail; }
+  if (r->slots_offset + (size_t)r->stride * r->blocks > r->size || in.connected.reader < 0 || in.connected.reader >= SIBERIA_AUDIO_READERS_MAX) goto fail;
   r->me = &((prefix *)r->h)->readers[in.connected.reader];
   r->late_ns = late_threshold(r->frames, r->h->sample_rate);
 
@@ -540,6 +541,7 @@ void siberia_audio_test_header(siberia_audio_publisher *p, const char *field, ui
   else if (!strcmp(field, "frames")) p->h->frames = value;
   else if (!strcmp(field, "blocks")) p->h->blocks = value;
   else if (!strcmp(field, "stride")) p->h->stride = value;
+  else if (!strcmp(field, "slots_offset")) p->h->slots_offset = value;
 }
 #endif
 
@@ -576,7 +578,7 @@ int siberia_audio_read(siberia_audio_reader *r, float *out, uint32_t capacity_fr
     if (r->cursor > head) return SIBERIA_NO_NEW_FRAME;
     /* Block head + 1 may be rewriting the slot of head + 1 - blocks, so at most blocks - 1 are safe. */
     if (head + 1 - r->cursor >= r->blocks) { r->skipped += head - r->cursor; r->cursor = head; }
-    slot *s = slot_at(r->h, r->h->slots_offset, r->stride, r->cursor, r->blocks);
+    slot *s = slot_at(r->h, r->slots_offset, r->stride, r->cursor, r->blocks);
 #ifndef SIBERIA_AUDIO_TEST_NO_RECHECK
     if (atomic_load_explicit(&s->seq, memory_order_acquire) != r->cursor) continue; /* overwritten: look again */
 #endif
