@@ -9,7 +9,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import siberia_video as sv
 
-NAME = "pytest %d" % os.getpid()
+NAME = sys.argv[2] if len(sys.argv) > 2 else "pytest %d" % os.getpid()
 
 
 def publish_child():
@@ -36,7 +36,7 @@ def publish_child():
 
 
 def main():
-    child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "child"], stdout=subprocess.PIPE, text=True)
+    child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "child", NAME], stdout=subprocess.PIPE, text=True)
     assert child.stdout.readline().strip() == "ready"
     sub = err = None
     for _ in range(100):
