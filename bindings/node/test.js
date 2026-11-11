@@ -11,17 +11,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cfg = (app, extra) => Object.assign({ app, name: app, project: 't', tag: '', port: PORT, clockRank: 0, roles: 0 }, extra);
 
 async function master() {
-  const b = addon.open(cfg('nodemaster', { clockRank: 2, roles: 1 | 8 | 16 }));
+  const b = addon.open(cfg('nodemaster', { clockRank: 2, roles: 1 | 8 | 16 | 64 }));
   addon.paramAdd(b, 'level', 1, 0, 1, 0);
   addon.clockSet(b, 100, 0, 1, 1);
   const end = Date.now() + 10000;
-  while (Date.now() < end) { while (addon.poll(b, 0)) {} await sleep(5); }
+  const px = Buffer.from([255, 0, 0, 200, 0, 0, 255, 100]); // 2 entries, format 0: r g b luma
+  let n = 0;
+  while (Date.now() < end) {
+    while (addon.poll(b, 0)) {}
+    if (++n % 20 === 0 && addon.sendColours(b, 'vrs', 0, 2, 1, 0, 0, px) < 0) throw new Error('sendColours failed');
+    await sleep(5);
+  }
   addon.close(b);
 }
 
 async function follower() {
   const child = spawn(process.execPath, [__filename, addonPath, 'master'], { stdio: 'inherit' });
-  const b = addon.open(cfg('nodefollower', { roles: 2 | 4 | 32 }));
+  const b = addon.open(cfg('nodefollower', { roles: 2 | 4 | 32 | 128 }));
   let peer = null;
   for (let i = 0; i < 100 && !peer; i++) {
     while (addon.poll(b, 0)) {}
@@ -29,6 +35,14 @@ async function follower() {
     await sleep(50);
   }
   if (!peer) throw new Error('discovery of the node master failed');
+  let col = null;
+  for (let i = 0; i < 100 && !col; i++) {
+    let j;
+    while ((j = addon.poll(b, 0))) { const ev = JSON.parse(j); if (ev.type === 'COLOURS') col = ev; }
+    await sleep(50);
+  }
+  if (!col || col.feed !== 'vrs' || col.w !== 2 || col.data !== 'ff0000c8' + '0000ff64') throw new Error('COLOURS not received: ' + JSON.stringify(col));
+  if (addon.sendColours(b, 'x', 0, 2, 1, 0, 0, Buffer.alloc(3)) >= 0) throw new Error('bad size accepted');
   await sleep(2000);
   const beat = addon.beat(b);
   if (!beat || Math.abs(beat[0] - 100) > 0.01) throw new Error('clock not following: ' + beat);

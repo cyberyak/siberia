@@ -448,11 +448,33 @@ static void test_identity(void) {
   CHECK(!find(l, n, a) && !find(l, n, b));
 }
 
+#ifdef SIBERIA_AUDIO_TEST_YIELD
+void siberia_audio_test_header(siberia_audio_publisher *p, const char *field, uint32_t value);
+// SIB-28: a publisher that writes an out-of-range header must be refused, not trusted.
+static void test_hostile_header(void) {
+  struct { const char *field; uint32_t value; } bad[] = {
+    { "channels", 9 }, { "channels", 0 }, { "channels", 100000 }, { "frames", 16 }, { "frames", 1000000 }, { "blocks", 8 }, { "blocks", 1u << 30 }, { "stride", 64 },
+  };
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+    siberia_audio_publisher *p; siberia_audio_reader *r = NULL; siberia_audio_format f = format();
+    char *name = unique();
+    EQ(siberia_audio_create(name, &f, &p), SIBERIA_OK);
+    siberia_audio_test_header(p, bad[i].field, bad[i].value);
+    EQ(siberia_audio_connect(name, &r), SIBERIA_ERR_VERSION);
+    CHECK(r == NULL);
+    siberia_audio_destroy(p);
+  }
+}
+#endif
+
 int main(int argc, char **argv) {
   self = argv[0];
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc >= 5 && !strcmp(argv[1], "child")) return child(argv[2], argv[3], argv[4]);
   const char *mode = argc > 1 ? argv[1] : "all";
+#ifdef SIBERIA_AUDIO_TEST_YIELD
+  if (!strcmp(mode, "header")) { test_hostile_header(); printf("%d checks, %d failures\n", checks, failures); return failures != 0; }
+#endif
   if (!strcmp(mode, "stress")) { int bad = run_stress(0); printf("%d checks, %d failures\n", checks, failures); return bad; }
   if (!strcmp(mode, "expect-tears")) return run_stress(1);
   struct { const char *name; void (*fn)(void); } tests[] = {
