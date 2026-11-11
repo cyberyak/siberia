@@ -78,6 +78,18 @@ static napi_value CueGo(napi_env env, napi_callback_info info) { /* (bus, target
   ARGS(5); char key[64]; str(env, a[2], key, 64);
   return dbl(env, sbus_cue_send(handle(env, a[0]), SBUS_CUE_GO, id64(env, a[1]), key, "", num(env, a[3]), 0, 0, (uint32_t)i32(env, a[4]), 0, 0, 0, 0));
 }
+static napi_value Ports(napi_env env, napi_callback_info info) { /* (bus, '{"ports":[...]}' JSON, state) -> 0 or -1 */
+  ARGS(3); static char js[16384]; char state[64] = ""; sbus_port list[SBUS_MAX_PORTS]; char st[64]; uint32_t g; int pg, pgs;
+  str(env, a[1], js, sizeof js); str(env, a[2], state, sizeof state);
+  int n = sbus_ports_from_json(js, &g, &pg, &pgs, st, list, SBUS_MAX_PORTS);
+  if (n < 0) { napi_throw_error(env, NULL, "ports: not a list of ports"); return NULL; }
+  return dbl(env, sbus_ports(handle(env, a[0]), list, n, state));
+}
+static napi_value PeerPorts(napi_env env, napi_callback_info info) { /* (bus, senderHex) -> JSON string or null */
+  ARGS(2); static char js[16384];
+  if (sbus_peer_ports_json(handle(env, a[0]), id64(env, a[1]), js, sizeof js) < 0) return NULL;
+  return jstr(env, js);
+}
 static napi_value Now(napi_env env, napi_callback_info info) { (void)info; return dbl(env, (double)sbus_now_ns()); }
 
 #define FN(name, f) { name, NULL, f, NULL, NULL, NULL, napi_default, NULL }
@@ -86,6 +98,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("beat", Beat),
     FN("clockSet", ClockSet), FN("paramAdd", ParamAdd), FN("paramPublish", ParamPublish), FN("paramSet", ParamSet),
     FN("paramSubscribe", ParamSubscribe), FN("peerParam", PeerParam), FN("cueGo", CueGo), FN("nowNs", Now),
+    FN("ports", Ports), FN("peerPorts", PeerPorts),
   };
   napi_define_properties(env, exports, sizeof d / sizeof d[0], d);
   return exports;

@@ -51,8 +51,103 @@ static void test_lan_filter(void) {
     CHECK(sbus_addr_is_lan(a.s_addr) == c[i].ok, "LAN filter %s expected %d", c[i].ip, c[i].ok);
   }
 }
+/* PORTS: codec for every kind, an unknown kind, paging, the JSON form, and two peers seeing each other's changes within 1 s. */
+static sbus_port mkport(int dir, int kind, const char *name, const char *project, const char *tag, int status) {
+  sbus_port p; memset(&p, 0, sizeof p); p.direction = (uint8_t)dir; p.kind = (uint8_t)kind; p.status = (uint8_t)status;
+  snprintf(p.name, 64, "%s", name); snprintf(p.project, 64, "%s", project); snprintf(p.tag, 64, "%s", tag); return p;
+}
+static int same_port(const sbus_port *a, const sbus_port *b) {
+  return a->direction == b->direction && a->kind == b->kind && a->raw_kind == b->raw_kind && a->status == b->status &&
+         !strcmp(a->name, b->name) && !strcmp(a->project, b->project) && !strcmp(a->tag, b->tag);
+}
+static int wait_ports(sbus *a, uint64_t from, int n, int dir, int status, int ms, double *took_ms) {
+  uint64_t t0 = sbus_now_ns();
+  while ((sbus_now_ns() - t0) / 1000000 < (uint64_t)ms) {
+    sbus_event ev; sbus_poll(a, &ev, 5);
+    sbus_port l[SBUS_MAX_PORTS]; char st[64];
+    int c = sbus_peer_ports(a, from, l, SBUS_MAX_PORTS, st, sizeof st);
+    if (c == n && (n == 0 || (l[0].direction == dir && l[0].status == status))) { *took_ms = (double)(sbus_now_ns() - t0) / 1e6; return 1; }
+  }
+  return 0;
+}
+static void test_ports(uint16_t port) {
+  const char *names[] = {"other", "stream", "bank", "param", "display", "universe", "audio", "midi", "osc", "camera"};
+  sbus_port in[12]; int n = 0;
+  for (int k = 0; k <= 9; k++) in[n++] = mkport(k & 1, k, names[k], k < 4 ? "Night set" : "", k == 2 ? "Left wall" : "", k % 3);
+  in[n] = mkport(1, 0, "future", "p \"q\" é", "", 1); in[n].raw_kind = 23; n++; /* a kind from a later draft */
+  static uint8_t pages[16][SBUS_MAX_PAYLOAD]; size_t lens[16];
+  int np = sbus_ports_encode(7, "Night set · cue 12", in, n, pages, lens, 16);
+  CHECK(np == 1, "ports encode: %d page(s)", np);
+  sbus_port out[SBUS_MAX_PORTS]; char st[64]; uint32_t gen; int pg, pgs;
+  int c = sbus_ports_decode(pages[0], lens[0], &gen, &pg, &pgs, st, out, SBUS_MAX_PORTS);
+  CHECK(c == n && gen == 7 && pg == 0 && pgs == 1 && !strcmp(st, "Night set · cue 12"), "ports decode header: c=%d gen=%u", c, gen);
+  for (int i = 0; i < c && i < n; i++) {
+    sbus_port want = in[i]; if (want.raw_kind == 0) want.raw_kind = want.kind; else want.kind = 0;
+    CHECK(same_port(&out[i], &want), "ports round trip entry %d (%s)", i, i < 10 ? names[i] : "unknown kind");
+  }
+  CHECK(out[10].kind == SBUS_KIND_OTHER && out[10].raw_kind == 23, "unknown kind decodes as other, keeps byte 23");
+  CHECK(!strcmp(sbus_kind_name(out[10].kind), "other") && !strcmp(sbus_kind_name(3), "param"), "kind names");
+  /* JSON round trip, including the unknown kind and escapes */
+  static char js[16384]; sbus_port back[SBUS_MAX_PORTS]; char st2[64]; uint32_t g2; int p2, ps2;
+  sbus_ports_to_json(7, 0, 1, st, out, c, js, sizeof js);
+  CHECK(strstr(js, "\"kind\":23") != NULL && strstr(js, "\"kind\":\"universe\"") != NULL, "ports json kinds: %s", js);
+  int c2 = sbus_ports_from_json(js, &g2, &p2, &ps2, st2, back, SBUS_MAX_PORTS);
+  CHECK(c2 == c && g2 == 7 && ps2 == 1 && !strcmp(st2, st), "ports json header: c2=%d", c2);
+  for (int i = 0; i < c2 && i < c; i++) CHECK(same_port(&back[i], &out[i]), "ports json round trip entry %d", i);
+  static char js2[16384]; sbus_ports_to_json(g2, p2, ps2, st2, back, c2, js2, sizeof js2);
+  CHECK(!strcmp(js, js2), "ports json encodes the same after a round trip");
+  /* paging: long names fill the pages, every page within the limit, nothing lost */
+  sbus_port many[40]; char long_name[64]; memset(long_name, 'x', 60); long_name[60] = 0;
+  for (int i = 0; i < 40; i++) { many[i] = mkport(i & 1, 1 + i % 9, long_name, long_name, long_name, 0); many[i].name[0] = (char)('A' + i % 26); many[i].name[1] = (char)('a' + i / 26); }
+  np = sbus_ports_encode(9, "s", many, 40, pages, lens, 16);
+  CHECK(np > 1 && np <= 16, "ports paging: %d pages", np);
+  int total = 0;
+  for (int i = 0; i < np; i++) {
+    CHECK(lens[i] <= SBUS_MAX_PAYLOAD, "page %d length %zu", i, lens[i]);
+    c = sbus_ports_decode(pages[i], lens[i], &gen, &pg, &pgs, st, out, SBUS_MAX_PORTS);
+    CHECK(c > 0 && pg == i && pgs == np && gen == 9, "page %d header", i);
+    for (int k = 0; k < c; k++) CHECK(!strcmp(out[k].name, many[total + k].name), "paged entry %d", total + k);
+    total += c;
+  }
+  CHECK(total == 40, "paging keeps all entries: %d", total);
+  CHECK(sbus_ports_decode(pages[0], 5, &gen, &pg, &pgs, st, out, SBUS_MAX_PORTS) < 0, "short payload is refused");
+
+  /* two peers on the bus */
+  sbus_config ca = {.app = "vrs", .name = "VRS", .project = "Night set", .port = port, .roles = SBUS_ROLE_FEED_PUBLISHER};
+  sbus_config cb = {.app = "lights", .name = "Lights", .project = "Night set", .port = port, .roles = SBUS_ROLE_FEED_SUBSCRIBER};
+  sbus *a = sbus_open(&ca), *b = sbus_open(&cb);
+  CHECK(a && b, "ports: open two peers");
+  if (!a || !b) return;
+  double took = 0; sbus_port la[2], lb[2];
+  la[0] = mkport(SBUS_PORT_OUT, SBUS_KIND_STREAM, "main", "Night set", "", SBUS_PORT_LIVE);
+  lb[0] = mkport(SBUS_PORT_IN, SBUS_KIND_STREAM, "main", "Night set", "", SBUS_PORT_LIVE);
+  lb[1] = mkport(SBUS_PORT_OUT, SBUS_KIND_UNIVERSE, "sACN 1", "", "", SBUS_PORT_LIVE);
+  sbus_ports(a, la, 1, "Show A · cue 3"); sbus_ports(b, lb, 2, "Show B");
+  CHECK(wait_ports(b, sbus_sender_id(a), 1, SBUS_PORT_OUT, SBUS_PORT_LIVE, 1000, &took), "Lights sees VRS's ports within 1 s");
+  CHECK(wait_ports(a, sbus_sender_id(b), 2, SBUS_PORT_IN, SBUS_PORT_LIVE, 1000, &took), "VRS sees Lights' ports within 1 s");
+  char pst[64]; sbus_port seen[SBUS_MAX_PORTS]; sbus_peer_ports(a, sbus_sender_id(b), seen, SBUS_MAX_PORTS, pst, sizeof pst);
+  CHECK(!strcmp(pst, "Show B") && same_port(&seen[0], &(sbus_port){.direction = 0, .kind = 1, .raw_kind = 1, .name = "main", .project = "Night set"}), "peer ports content, state '%s'", pst);
+  CHECK(seen[0].kind == la[0].kind && !strcmp(seen[0].name, la[0].name) && !strcmp(seen[0].project, la[0].project), "an in and an out share one identity");
+  /* a status change is a list change: the reader sees it within 1 s */
+  lb[0].status = SBUS_PORT_STALE; sbus_ports(b, lb, 2, "Show B");
+  uint64_t t0 = sbus_now_ns(); int saw = 0;
+  while ((sbus_now_ns() - t0) < 1000000000ull && !saw) {
+    sbus_event ev; sbus_poll(a, &ev, 5); sbus_peer_ports(a, sbus_sender_id(b), seen, SBUS_MAX_PORTS, pst, sizeof pst); saw = seen[0].status == SBUS_PORT_STALE;
+  }
+  CHECK(saw, "a status change reaches the other peer within 1 s");
+  /* a late joiner learns the list from the answers to its HELLO */
+  sbus_config cc = {.app = "late", .name = "Late", .project = "", .port = port};
+  sbus *l = sbus_open(&cc); CHECK(l != NULL, "late joiner opens");
+  if (l) {
+    CHECK(wait_ports(l, sbus_sender_id(a), 1, SBUS_PORT_OUT, SBUS_PORT_LIVE, 1500, &took), "a late joiner learns VRS's ports");
+    sbus_close(l);
+  }
+  sbus_close(a); sbus_close(b);
+}
+
 int main(int argc, char **argv) {
   test_lan_filter();
+  test_ports((uint16_t)(48000 + getpid() % 90));
   double secs = argc > 1 ? atof(argv[1]) : 20;
   uint16_t port = (uint16_t)(47900 + getpid() % 90);
   int p[2]; if (pipe(p)) return 2;

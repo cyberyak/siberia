@@ -76,6 +76,9 @@ typedef struct {
   uint32_t dd_seq[64]; uint8_t dd_status[64]; int dd_n, dd_pos;
   tsample ts[16]; int ts_n, ts_pos; uint64_t last_ping_ns; int pings;
   rparam rp[MAX_PARAMS]; int rp_n; uint32_t rp_gen; uint32_t rp_mask; int rp_pages; int rp_complete;
+  /* PORTS: pt* = the generation being collected, ports* = the last complete one */
+  sbus_port pt[SBUS_MAX_PORTS], ports[SBUS_MAX_PORTS]; char pt_state[64], pstate[64];
+  int pt_have, pt_n, pt_pages, pt_queried, ports_n, ports_have; uint32_t pt_gen, pt_mask, ports_gen; uint64_t pt_t;
 } peer;
 typedef struct { char key[48], label[48], group[64], unit[64]; uint8_t kind, flags; float min, max, def, value; } lparam;
 typedef struct { int used; uint64_t sender; int rate_hz; uint64_t lease_end, last_send, last_full; float sent[MAX_PARAMS]; int sent_valid; } insub;
@@ -103,6 +106,7 @@ struct sbus {
   double f_corr; double f_corr_beat0;
   lparam lp[MAX_PARAMS]; int lp_n; uint32_t lp_gen; int desc_dirty;
   insub in[MAX_SUBS]; outsub out[MAX_SUBS];
+  sbus_port lports[SBUS_MAX_PORTS]; int lports_n; char pstate[64]; uint32_t ports_gen; int ports_dirty; uint64_t last_ports_tx;
   uint64_t query_last[4];
   int drop_type[4], drop_n[4];
   uint64_t t_start;
@@ -162,7 +166,7 @@ static size_t enc_hello(sbus *b, uint8_t state, uint8_t *out) {
   w_str(&w, b->app, SBUS_NAME_MAX); w_str(&w, b->name, SBUS_NAME_MAX); w_str(&w, b->project, SBUS_NAME_MAX); w_str(&w, b->tag, SBUS_NAME_MAX);
   return w.n;
 }
-static const uint16_t ALL_TYPES[] = {0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x201, 0x301, 0x302, 0x303, 0x304, 0x401, 0x402, 0x501, 0x502, 0x503};
+static const uint16_t ALL_TYPES[] = {0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x109, 0x201, 0x301, 0x302, 0x303, 0x304, 0x401, 0x402, 0x501, 0x502, 0x503};
 static size_t enc_caps(sbus *b, uint8_t *out) {
   W w = {out, 0, MAX_PAYLOAD, 0};
   w_u32(&w, b->cfg.roles); w_u32(&w, b->cfg.output_latency_us); w_u32(&w, 0); w_u8(&w, b->cfg.clock_rank);
@@ -343,6 +347,45 @@ static void params_tick(sbus *b, uint64_t now) {
   }
 }
 
+/* ---- ports (spec PORTS 0x0109) ---- */
+enum { MAX_PORT_PAGES = 16 };
+static void ev_base(sbus_event *ev, int type, uint64_t from, uint32_t seq, uint8_t flags, uint64_t t, uint64_t rx);
+static void send_ports(sbus *b, uint64_t delay_ns) {
+  static __thread uint8_t pages[MAX_PORT_PAGES][SBUS_MAX_PAYLOAD]; size_t lens[MAX_PORT_PAGES];
+  int np = sbus_ports_encode(b->ports_gen, b->pstate, b->lports, b->lports_n, pages, lens, MAX_PORT_PAGES);
+  for (int pg = 0; pg < np; pg++) {
+    if (delay_ns) send_later(b, delay_ns, SBUS_PORTS, 0, pages[pg], lens[pg]);
+    else send_msg(b, SBUS_PORTS, 0, pages[pg], lens[pg], NULL);
+  }
+  b->last_ports_tx = sbus_now_ns();
+}
+static void handle_ports(sbus *b, peer *p, R *r, uint64_t now) {
+  uint32_t gen; int pg, np; char st[64]; static __thread sbus_port tmp[SBUS_MAX_PORTS];
+  int c = sbus_ports_decode(r->p, r->n, &gen, &pg, &np, st, tmp, SBUS_MAX_PORTS);
+  if (c < 0 || np > MAX_PORT_PAGES) return;
+  if (!p->pt_have || gen != p->pt_gen) {
+    if (p->pt_have && (int32_t)(gen - p->pt_gen) < 0) return; /* an older generation */
+    p->pt_gen = gen; p->pt_have = 1; p->pt_mask = 0; p->pt_n = 0; p->pt_pages = np; p->pt_t = now; p->pt_queried = 0;
+  }
+  if (np != p->pt_pages || (p->pt_mask & (1u << pg)) || p->pt_n + c > SBUS_MAX_PORTS) return;
+  memcpy(p->pt + p->pt_n, tmp, (size_t)c * sizeof(sbus_port)); p->pt_n += c; p->pt_mask |= 1u << pg;
+  snprintf(p->pt_state, 64, "%s", st);
+  if (p->pt_mask != (1u << np) - 1) return;
+  memcpy(p->ports, p->pt, (size_t)p->pt_n * sizeof(sbus_port)); p->ports_n = p->pt_n; p->ports_gen = gen; p->ports_have = 1;
+  snprintf(p->pstate, 64, "%s", p->pt_state); p->info.ports_count = p->ports_n;
+  sbus_event ev; ev_base(&ev, SBUS_PORTS, p->info.sender, 0, 0, 0, now); ev.u.ports.generation = gen; ev.u.ports.count = p->ports_n; push_event(b, &ev);
+}
+static void ports_tick(sbus *b, uint64_t now) {
+  if (b->ports_dirty && now - b->last_ports_tx >= 100000000ull) { b->ports_dirty = 0; send_ports(b, 0); }
+  for (int i = 0; i < MAX_PEERS; i++) { /* pages missing after 500 ms: ask once */
+    peer *p = &b->peers[i];
+    if (!p->used || !p->pt_have || p->pt_queried || p->pt_mask == (1u << p->pt_pages) - 1 || now - p->pt_t < 500000000ull) continue;
+    p->pt_queried = 1;
+    uint8_t q[16]; W w = {q, 0, sizeof q, 0}; w_u64(&w, p->info.sender); w_u16(&w, SBUS_PORTS);
+    send_msg(b, SBUS_QUERY, 0, q, w.n, NULL);
+  }
+}
+
 /* ---- pending (acknowledged) sends ---- */
 static int pending_start(sbus *b, int type, int flags, const uint8_t *payload, size_t len, uint64_t target, const char *target_app) {
   pending *pd = &b->pend[b->pend_pos]; b->pend_pos = (b->pend_pos + 1) % MAX_PENDING;
@@ -432,8 +475,10 @@ static void handle_hello(sbus *b, peer *p, int type, R *r, int is_new, uint64_t 
     sbus_event ev; ev_base(&ev, SBUS_EV_PEER_UP, p->info.sender, 0, 0, 0, now); push_event(b, &ev);
     if (type == SBUS_HELLO) {
       uint8_t pl[MAX_PAYLOAD]; size_t n = enc_hello(b, 1, pl); /* answer within 0-200 ms */
-      send_later(b, (uint64_t)(arc4random() % 200) * 1000000ull, SBUS_PRESENCE, 0, pl, n);
+      uint64_t d = (uint64_t)(arc4random() % 200) * 1000000ull;
+      send_later(b, d, SBUS_PRESENCE, 0, pl, n);
       send_later(b, 30000000ull, SBUS_CAPABILITIES, 0, pl, enc_caps(b, pl));
+      send_ports(b, d + 5000000ull); /* after the PRESENCE that introduces us */
     }
   }
 }
@@ -541,11 +586,12 @@ static void handle_subscribe(sbus *b, peer *p, R *r, uint64_t now) {
 static void handle_query(sbus *b, peer *p, R *r, uint64_t now) {
   uint64_t target = r_u64(r); unsigned type = r_u16(r); if (r->err || (target && target != b->id)) return;
   (void)p;
-  int slot = type == SBUS_CAPABILITIES ? 0 : type == SBUS_PARAM_DESCRIBE ? 1 : type == SBUS_CLOCK ? 2 : -1;
+  int slot = type == SBUS_CAPABILITIES ? 0 : type == SBUS_PARAM_DESCRIBE ? 1 : type == SBUS_CLOCK ? 2 : type == SBUS_PORTS ? 3 : -1;
   if (slot < 0 || now - b->query_last[slot] < 100000000ull) return; /* merge answers within 100 ms */
   b->query_last[slot] = now;
   if (type == SBUS_CAPABILITIES) send_caps(b);
   else if (type == SBUS_PARAM_DESCRIBE) { if (b->lp_n) send_describe(b); }
+  else if (type == SBUS_PORTS) send_ports(b, 0);
   else if (b->cfg.clock_rank) send_clock(b, now);
 }
 
@@ -623,6 +669,7 @@ static void handle(sbus *b, const uint8_t *buf, size_t n, const struct sockaddr_
   case SBUS_QUERY: handle_query(b, p, &r, now); break;
   case SBUS_CLOCK: if (latest_wins_ok(p, (int)type, seq)) handle_clock(b, p, seq, &r, now); break;
   case SBUS_PARAM_DESCRIBE: handle_describe(p, &r); break;
+  case SBUS_PORTS: handle_ports(b, p, &r, now); break;
   case SBUS_PARAM_VALUES: if (latest_wins_ok(p, (int)type, seq)) handle_values(b, p, &r); break;
   case SBUS_PARAM_SET: handle_pset(b, p, seq, (uint8_t)flags, t, &r, now); break;
   case SBUS_PARAM_SUBSCRIBE: handle_subscribe(b, p, &r, now); break;
@@ -660,7 +707,7 @@ static void tick(sbus *b, uint64_t now) {
       uint8_t pl[8]; W w = {pl, 0, 8, 0}; w_u64(&w, now); unicast_to(b, m, SBUS_TIME_PING, pl, 8);
     }
   }
-  params_tick(b, now); pending_tick(b, now);
+  params_tick(b, now); pending_tick(b, now); ports_tick(b, now);
 }
 
 static void *thread_main(void *arg) {
@@ -728,6 +775,7 @@ sbus *sbus_open(const sbus_config *cfg) {
   send_msg(b, SBUS_HELLO, 0, pl, n, NULL);
   send_later(b, 100000000ull, SBUS_HELLO, 0, pl, n); send_later(b, 300000000ull, SBUS_HELLO, 0, pl, n);
   send_caps(b); b->last_presence = sbus_now_ns();
+  b->ports_gen = 1; b->ports_dirty = 1; /* an empty list goes out right after HELLO and CAPABILITIES */
   pthread_mutex_unlock(&b->mu);
   pthread_create(&b->thread, NULL, thread_main, b);
   return b;
@@ -933,7 +981,7 @@ static const char *type_name(int t) {
   case SBUS_CLOCK: return "CLOCK"; case SBUS_PARAM_DESCRIBE: return "PARAM_DESCRIBE"; case SBUS_PARAM_VALUES: return "PARAM_VALUES";
   case SBUS_PARAM_SET: return "PARAM_SET"; case SBUS_PARAM_SUBSCRIBE: return "PARAM_SUBSCRIBE"; case SBUS_CUE_GO: return "CUE_GO";
   case SBUS_SCENE_GO: return "SCENE_GO"; case SBUS_COLOURS: return "COLOURS"; case SBUS_LEVELS: return "LEVELS"; case SBUS_ONSET: return "ONSET";
-  case SBUS_DECK: return "DECK"; case SBUS_EV_PEER_UP: return "PEER_UP"; case SBUS_EV_PEER_DOWN: return "PEER_DOWN"; case SBUS_EV_MASTER: return "MASTER";
+  case SBUS_PORTS: return "PORTS"; case SBUS_DECK: return "DECK"; case SBUS_EV_PEER_UP: return "PEER_UP"; case SBUS_EV_PEER_DOWN: return "PEER_DOWN"; case SBUS_EV_MASTER: return "MASTER";
   default: return "UNKNOWN";
   }
 }
@@ -959,6 +1007,7 @@ int sbus_event_json(const sbus_event *ev, char *out, size_t size) {
         (unsigned long long)c->target, jnum(c->at_beat), (unsigned long long)c->at_ns, c->timeline, c->fade_ms, c->quantise, c->quantise_n, c->curve, c->action);
     jesc(out, size, c->key); CAT("\",\"target_app\":\""); jesc(out, size, c->target_app); CAT("\"");
     break; }
+  case SBUS_PORTS: CAT(",\"generation\":%u,\"count\":%d", ev->u.ports.generation, ev->u.ports.count); break;
   case SBUS_PARAM_SET:
     CAT(",\"index\":%u,\"value\":%.9g,\"ramp_ms\":%u,\"key\":\"", ev->u.pset.index, ev->u.pset.value, ev->u.pset.ramp_ms); jesc(out, size, ev->u.pset.key); CAT("\""); break;
   case SBUS_ACK:
@@ -989,4 +1038,171 @@ int sbus_peers_json(sbus *b, char *out, size_t size) {
     CAT("\",\"tag\":\""); jesc(out, size, pi[i].tag); CAT("\"}");
   }
   CAT("]"); return (int)strlen(out);
+}
+
+/* ---- ports: API, codec and JSON form ---- */
+static const char *KIND_NAMES[10] = {"other", "stream", "bank", "param", "display", "universe", "audio", "midi", "osc", "camera"};
+static const char *STATUS_NAMES[3] = {"live", "stale", "missing"};
+const char *sbus_kind_name(int kind) { return kind >= 0 && kind <= 9 ? KIND_NAMES[kind] : "other"; }
+static void port_set_raw(sbus_port *p, unsigned raw) { p->raw_kind = (uint8_t)raw; p->kind = raw <= 9 ? (uint8_t)raw : 0; }
+
+int sbus_ports_encode(uint32_t generation, const char *state, const sbus_port *ports, int n,
+                      uint8_t pages[][SBUS_MAX_PAYLOAD], size_t *lens, int max_pages) {
+  uint8_t st[64]; W sw = {st, 0, sizeof st, 0}; w_str(&sw, state, SBUS_NAME_MAX);
+  size_t hl = 8 + sw.n, pos = hl; int np = 0, cnt[32] = {0};
+  if (max_pages > 32) max_pages = 32;
+  for (int i = 0; i < n; i++) {
+    uint8_t ent[200]; W e = {ent, 0, sizeof ent, 0}; const sbus_port *p = &ports[i];
+    w_u8(&e, p->direction ? 1 : 0); w_u8(&e, p->raw_kind ? p->raw_kind : p->kind); w_u8(&e, p->status); w_u8(&e, 0);
+    w_str(&e, p->name, SBUS_NAME_MAX); w_str(&e, p->project, SBUS_NAME_MAX); w_str(&e, p->tag, SBUS_NAME_MAX);
+    if (pos + e.n > SBUS_MAX_PAYLOAD && cnt[np] > 0) { lens[np] = pos; if (++np >= max_pages) return -1; pos = hl; }
+    memcpy(pages[np] + pos, ent, e.n); pos += e.n; cnt[np]++;
+  }
+  lens[np] = pos; np++;
+  for (int pg = 0; pg < np; pg++) {
+    W h = {pages[pg], 0, hl, 0};
+    w_u32(&h, generation); w_u8(&h, (unsigned)pg); w_u8(&h, (unsigned)np); w_u16(&h, (unsigned)cnt[pg]); w_bytes(&h, st, sw.n);
+  }
+  return np;
+}
+int sbus_ports_decode(const uint8_t *payload, size_t len, uint32_t *generation, int *page, int *pages,
+                      char state[64], sbus_port *out, int max) {
+  R r = {payload, len, 0, 0};
+  *generation = r_u32(&r); *page = (int)r_u8(&r); *pages = (int)r_u8(&r); unsigned cnt = r_u16(&r); r_str(&r, state, 64);
+  if (r.err || *pages == 0 || *page >= *pages || cnt > (unsigned)max) return -1;
+  for (unsigned i = 0; i < cnt; i++) {
+    sbus_port *p = &out[i]; memset(p, 0, sizeof *p);
+    p->direction = r_u8(&r) ? 1 : 0; port_set_raw(p, r_u8(&r)); p->status = (uint8_t)r_u8(&r); r_u8(&r);
+    r_str(&r, p->name, 64); r_str(&r, p->project, 64); r_str(&r, p->tag, 64);
+    if (r.err) return -1;
+  }
+  return (int)cnt;
+}
+
+int sbus_ports(sbus *b, const sbus_port *list, int n, const char *state) {
+  if (n < 0 || n > SBUS_MAX_PORTS || (n && !list)) return -1;
+  sbus_port nl[SBUS_MAX_PORTS]; char ns[64]; memset(nl, 0, sizeof nl); memset(ns, 0, sizeof ns);
+  for (int i = 0; i < n; i++) { /* normalise: strings cut to the wire limit, padding zeroed, so equal lists compare equal */
+    nl[i].direction = list[i].direction ? 1 : 0; nl[i].status = list[i].status;
+    port_set_raw(&nl[i], list[i].raw_kind ? list[i].raw_kind : list[i].kind);
+    snprintf(nl[i].name, 64, "%.63s", list[i].name); snprintf(nl[i].project, 64, "%.63s", list[i].project); snprintf(nl[i].tag, 64, "%.63s", list[i].tag);
+  }
+  snprintf(ns, 64, "%.63s", state ? state : "");
+  pthread_mutex_lock(&b->mu);
+  if (n != b->lports_n || memcmp(nl, b->lports, (size_t)n * sizeof(sbus_port)) || strcmp(ns, b->pstate)) {
+    memcpy(b->lports, nl, (size_t)n * sizeof(sbus_port)); b->lports_n = n; memcpy(b->pstate, ns, 64);
+    b->ports_gen++; b->ports_dirty = 1;
+  }
+  pthread_mutex_unlock(&b->mu); return 0;
+}
+int sbus_peer_ports(sbus *b, uint64_t sender, sbus_port *out, int max, char *state, size_t state_size) {
+  pthread_mutex_lock(&b->mu); int r = -1;
+  if (!sender || sender == b->id) {
+    r = b->lports_n < max ? b->lports_n : max; memcpy(out, b->lports, (size_t)r * sizeof(sbus_port));
+    if (state && state_size) snprintf(state, state_size, "%s", b->pstate);
+  } else {
+    peer *p = find_peer(b, sender);
+    if (p && p->ports_have) {
+      r = p->ports_n < max ? p->ports_n : max; memcpy(out, p->ports, (size_t)r * sizeof(sbus_port));
+      if (state && state_size) snprintf(state, state_size, "%s", p->pstate);
+    }
+  }
+  pthread_mutex_unlock(&b->mu); return r;
+}
+
+static void ports_json(const char *from, uint32_t gen, int page, int pages, const char *state, const sbus_port *ports, int n, char *out, size_t size) {
+  out[0] = 0; CAT("{\"v\":\"1.0\",\"type\":\"PORTS\"");
+  if (from) CAT(",\"from\":\"%s\"", from);
+  CAT(",\"generation\":%u,\"page\":%d,\"pages\":%d,\"state\":\"", gen, page, pages); jesc(out, size, state); CAT("\",\"ports\":[");
+  for (int i = 0; i < n; i++) {
+    const sbus_port *p = &ports[i]; unsigned raw = p->raw_kind ? p->raw_kind : p->kind;
+    CAT("%s{\"direction\":\"%s\",\"kind\":", i ? "," : "", p->direction ? "out" : "in");
+    if (raw <= 9) CAT("\"%s\"", KIND_NAMES[raw]); else CAT("%u", raw);
+    CAT(",\"name\":\""); jesc(out, size, p->name); CAT("\",\"project\":\""); jesc(out, size, p->project);
+    CAT("\",\"tag\":\""); jesc(out, size, p->tag); CAT("\",\"status\":\"%s\"}", STATUS_NAMES[p->status <= 2 ? p->status : 2]);
+  }
+  CAT("]}");
+}
+int sbus_ports_to_json(uint32_t generation, int page, int pages, const char *state, const sbus_port *ports, int n, char *out, size_t size) {
+  ports_json(NULL, generation, page, pages, state, ports, n, out, size); return (int)strlen(out);
+}
+int sbus_peer_ports_json(sbus *b, uint64_t sender, char *out, size_t size) {
+  sbus_port *list = malloc(sizeof(sbus_port) * SBUS_MAX_PORTS); char st[64] = ""; out[0] = 0; if (!list) return -1;
+  int n = sbus_peer_ports(b, sender, list, SBUS_MAX_PORTS, st, sizeof st);
+  if (n < 0) { free(list); return -1; }
+  uint32_t gen = 0; char from[24]; snprintf(from, sizeof from, "%016llx", (unsigned long long)(sender ? sender : b->id));
+  pthread_mutex_lock(&b->mu);
+  if (!sender || sender == b->id) gen = b->ports_gen; else { peer *p = find_peer(b, sender); if (p) gen = p->ports_gen; }
+  pthread_mutex_unlock(&b->mu);
+  ports_json(from, gen, 0, 1, st, list, n, out, size); free(list); return (int)strlen(out);
+}
+
+/* A small reader for exactly the form above (any key order, unknown keys skipped). */
+static const char *jw(const char *p) { while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++; return p; }
+static const char *jstring(const char *p, char *out, size_t sz) { /* p at the opening quote */
+  size_t n = 0; p++;
+  while (*p && *p != '"') {
+    char c = *p++;
+    if (c == '\\' && *p) {
+      c = *p++;
+      if (c == 'n') c = '\n'; else if (c == 't') c = '\t'; else if (c == 'r') c = '\r';
+      else if (c == 'u') { unsigned v = 0; for (int k = 0; k < 4 && *p; k++) { char h = *p++; v = v * 16 + (unsigned)(h >= 'a' ? h - 'a' + 10 : h >= 'A' ? h - 'A' + 10 : h - '0'); } c = (char)v; }
+    }
+    if (out && n + 1 < sz) out[n++] = c;
+  }
+  if (out && sz) out[n] = 0;
+  return *p == '"' ? p + 1 : p;
+}
+static const char *jskip(const char *p) {
+  p = jw(p);
+  if (*p == '"') return jstring(p, NULL, 0);
+  if (*p == '{' || *p == '[') {
+    char close = *p == '{' ? '}' : ']'; p++;
+    for (;;) { p = jw(p); if (!*p) return p; if (*p == close) return p + 1; if (*p == ',' || *p == ':') { p++; continue; } p = jskip(p); }
+  }
+  while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != ':') p++;
+  return p;
+}
+/* Next member of an object: *pp starts at the opening brace or after the previous value. Returns the value or NULL at the end. */
+static const char *jnext(const char **pp, char *key, size_t ks) {
+  const char *p = jw(*pp);
+  if (*p == '{' || *p == ',') p = jw(p + 1);
+  if (*p != '"') { *pp = p; return NULL; }
+  p = jstring(p, key, ks); p = jw(p); if (*p == ':') p++;
+  p = jw(p); *pp = p; return p;
+}
+int sbus_ports_from_json(const char *json, uint32_t *generation, int *page, int *pages, char state[64], sbus_port *out, int max) {
+  const char *q = jw(json), *v; char key[32]; int n = 0, ok = 0;
+  if (*q != '{') return -1;
+  *generation = 0; *page = 0; *pages = 1; state[0] = 0;
+  while ((v = jnext(&q, key, sizeof key))) {
+    if (!strcmp(key, "generation")) *generation = (uint32_t)strtoul(v, NULL, 10);
+    else if (!strcmp(key, "page")) *page = atoi(v);
+    else if (!strcmp(key, "pages")) *pages = atoi(v);
+    else if (!strcmp(key, "state") && *v == '"') jstring(v, state, 64);
+    else if (!strcmp(key, "ports") && *v == '[') {
+      ok = 1; const char *a = jw(v + 1);
+      for (;;) {
+        a = jw(a); if (*a == ',') { a++; continue; }
+        if (*a != '{') break;
+        if (n >= max) return -1;
+        sbus_port *p = &out[n++]; memset(p, 0, sizeof *p); char k2[32], tmp[32]; const char *o = a, *w;
+        while ((w = jnext(&o, k2, sizeof k2))) {
+          if (!strcmp(k2, "direction") && *w == '"') { jstring(w, tmp, sizeof tmp); p->direction = !strcmp(tmp, "out"); }
+          else if (!strcmp(k2, "kind")) {
+            if (*w == '"') { jstring(w, tmp, sizeof tmp); unsigned raw = 0; for (unsigned i = 0; i < 10; i++) if (!strcmp(tmp, KIND_NAMES[i])) raw = i; port_set_raw(p, raw); }
+            else port_set_raw(p, (unsigned)strtoul(w, NULL, 10) & 0xFF);
+          }
+          else if (!strcmp(k2, "status") && *w == '"') { jstring(w, tmp, sizeof tmp); p->status = !strcmp(tmp, "stale") ? 1 : !strcmp(tmp, "missing") ? 2 : 0; }
+          else if (!strcmp(k2, "name") && *w == '"') jstring(w, p->name, 64);
+          else if (!strcmp(k2, "project") && *w == '"') jstring(w, p->project, 64);
+          else if (!strcmp(k2, "tag") && *w == '"') jstring(w, p->tag, 64);
+          o = jskip(w);
+        }
+        a = jskip(a);
+      }
+    }
+    q = jskip(v);
+  }
+  return ok ? n : -1;
 }

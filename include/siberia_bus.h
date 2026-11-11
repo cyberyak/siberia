@@ -18,6 +18,8 @@ extern "C" {
 
 #define SBUS_MAX_MSG 1200
 #define SBUS_HEADER 32
+#define SBUS_MAX_PAYLOAD (SBUS_MAX_MSG - SBUS_HEADER)
+#define SBUS_MAX_PORTS 64
 #define SBUS_PORT 47800
 #define SBUS_GROUP "239.255.83.66"
 #define SBUS_NAME_MAX 63
@@ -25,7 +27,7 @@ extern "C" {
 
 enum {
   SBUS_HELLO = 0x0101, SBUS_BYE = 0x0102, SBUS_PRESENCE = 0x0103, SBUS_CAPABILITIES = 0x0104,
-  SBUS_TIME_PING = 0x0105, SBUS_TIME_PONG = 0x0106, SBUS_ACK = 0x0107, SBUS_QUERY = 0x0108,
+  SBUS_TIME_PING = 0x0105, SBUS_TIME_PONG = 0x0106, SBUS_ACK = 0x0107, SBUS_QUERY = 0x0108, SBUS_PORTS = 0x0109,
   SBUS_CLOCK = 0x0201,
   SBUS_PARAM_DESCRIBE = 0x0301, SBUS_PARAM_VALUES = 0x0302, SBUS_PARAM_SET = 0x0303, SBUS_PARAM_SUBSCRIBE = 0x0304,
   SBUS_CUE_GO = 0x0401, SBUS_SCENE_GO = 0x0402,
@@ -66,6 +68,7 @@ typedef struct {
   int64_t offset_ns;      /* peer clock - local clock */
   uint64_t last_seen_ns;
   int param_count;        /* parameters described (complete generation only) */
+  int ports_count;        /* ports listed (complete PORTS generation only) */
 } sbus_peer_info;
 
 typedef struct {
@@ -98,6 +101,7 @@ typedef struct {
     struct { uint32_t acked_seq; uint16_t acked_type; uint8_t status; char detail[64]; } ack;
     struct { uint64_t onset_ns, onset_local_ns; double beat; float strength; uint8_t kind; char feed[64]; } onset;
     struct { uint64_t frame_ns, frame_local_ns; uint8_t layout, w, h, format; char feed[64]; uint16_t nbytes; uint8_t data[1100]; } colours;
+    struct { uint32_t generation; int count; } ports; /* a peer's complete PORTS list arrived: sbus_peer_ports() */
     struct { uint64_t block_ns; uint8_t count, flags; float rms, peak, bands[32]; char feed[64]; } levels;
   } u;
 } sbus_event;
@@ -119,6 +123,35 @@ int sbus_peers(sbus *b, sbus_peer_info *out, int max);
 int sbus_peers_json(sbus *b, char *out, size_t size);
 int64_t sbus_peer_offset(sbus *b, uint64_t sender, int *valid);
 uint64_t sbus_peer_to_local(sbus *b, uint64_t sender, uint64_t t); /* 0 if unknown peer */
+
+/* Ports (spec PORTS 0x0109): what this app reads and writes, and what other peers do. */
+enum { SBUS_PORT_IN = 0, SBUS_PORT_OUT = 1 };
+enum { SBUS_KIND_OTHER = 0, SBUS_KIND_STREAM, SBUS_KIND_BANK, SBUS_KIND_PARAM, SBUS_KIND_DISPLAY, SBUS_KIND_UNIVERSE,
+       SBUS_KIND_AUDIO, SBUS_KIND_MIDI, SBUS_KIND_OSC, SBUS_KIND_CAMERA };
+enum { SBUS_PORT_LIVE = 0, SBUS_PORT_STALE = 1, SBUS_PORT_MISSING = 2 };
+typedef struct {
+  uint8_t direction;      /* SBUS_PORT_IN / OUT */
+  uint8_t kind;           /* SBUS_KIND_*; a kind this library does not know reads as SBUS_KIND_OTHER */
+  uint8_t raw_kind;       /* the byte on the wire; when sending, 0 = use `kind` */
+  uint8_t status;         /* SBUS_PORT_* */
+  char name[64], project[64], tag[64];
+} sbus_port;
+/* Publish own ports and the one-line state ("Night set · cue 12"). Sent at once, merged to one message per 100 ms.
+ * Returns 0, or -1 for more than SBUS_MAX_PORTS. An unchanged list is not sent again. */
+int sbus_ports(sbus *b, const sbus_port *list, int n, const char *state);
+/* A peer's last complete list (sender 0 or own id = own). Returns the count, -1 when none is known yet. */
+int sbus_peer_ports(sbus *b, uint64_t sender, sbus_port *out, int max, char *state, size_t state_size);
+int sbus_peer_ports_json(sbus *b, uint64_t sender, char *out, size_t size); /* spec JSON form, one page with all ports */
+/* Codec, exposed for tests and bridges. encode fills pages (each up to SBUS_MAX_PAYLOAD bytes); returns the page count or -1. */
+int sbus_ports_encode(uint32_t generation, const char *state, const sbus_port *ports, int n,
+                      uint8_t pages[][SBUS_MAX_PAYLOAD], size_t *lens, int max_pages);
+/* decode one page payload; returns the entry count or -1 */
+int sbus_ports_decode(const uint8_t *payload, size_t len, uint32_t *generation, int *page, int *pages,
+                      char state[64], sbus_port *out, int max);
+int sbus_ports_to_json(uint32_t generation, int page, int pages, const char *state, const sbus_port *ports, int n, char *out, size_t size);
+/* parse the JSON form back; returns the entry count or -1 */
+int sbus_ports_from_json(const char *json, uint32_t *generation, int *page, int *pages, char state[64], sbus_port *out, int max);
+const char *sbus_kind_name(int kind);
 
 /* Clock. beat_at() answers for a local time (add the output latency yourself). */
 int sbus_beat_at(sbus *b, uint64_t local_ns, sbus_beat *out);
