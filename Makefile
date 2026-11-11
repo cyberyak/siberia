@@ -25,6 +25,8 @@ build/test_yield: test/test_siberia.c src/siberia.c include/siberia.h | build
 	$(CC) $(CFLAGS) -DSIBERIA_TEST_YIELD test/test_siberia.c src/siberia.c $(FRAMEWORKS) -o $@
 build/test_broken: test/test_siberia.c src/siberia.c include/siberia.h | build
 	$(CC) $(CFLAGS) -DSIBERIA_TEST_YIELD -DSIBERIA_TEST_NO_RECHECK test/test_siberia.c src/siberia.c $(FRAMEWORKS) -o $@
+build/test_slot_count: test/test_slot_count.c src/siberia.c include/siberia.h src/internal.h | build
+	$(CC) $(CFLAGS) test/test_slot_count.c $(FRAMEWORKS) -o $@
 CV_SOURCES = test/test_cv.c src/siberia_cv.c src/siberia.c include/siberia_cv.h include/siberia.h src/internal.h
 build/test_cv: test/test_cv.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -o $@
@@ -45,8 +47,9 @@ build/test_cv_yield: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
 build/test_cv_broken: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD -DSIBERIA_CV_TEST_NO_RECHECK test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
-test: all build/test_bridge build/test_dj build/test_osc_listen build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
+test: all build/test_bridge build/test_dj build/test_osc_listen build/test_slot_count build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
 	build/test_siberia
+	build/test_slot_count
 	build/test_yield stress
 	build/test_broken expect-tears
 	build/test_cv

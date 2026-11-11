@@ -107,6 +107,7 @@ struct siberia_subscriber {
   dispatch_semaphore_t cancelled;
   IOSurfaceRef surfaces[MAX_SLOTS];
   reader_entry *me;
+  uint32_t slot_count; /* cached at connect: the shared block is publisher-writable */
   _Atomic uint32_t dead;
   _Atomic uint32_t held;
   uint64_t last;
@@ -537,7 +538,9 @@ static int connect_into(siberia_subscriber *s, const char *name) {
   if (s->ctl->magic != MAGIC || s->ctl->version != SIBERIA_VERSION) { status = SIBERIA_ERR_VERSION; goto fail; }
   if (in.connected.reader < 0 || in.connected.reader >= MAX_READERS) goto fail;
   s->me = &s->ctl->readers[in.connected.reader];
-  for (uint32_t i = 0; i < s->ctl->slot_count; i++) if (!s->surfaces[i]) goto fail;
+  s->slot_count = s->ctl->slot_count;
+  if (s->slot_count > MAX_SLOTS) { status = SIBERIA_ERR_VERSION; goto fail; }
+  for (uint32_t i = 0; i < s->slot_count; i++) if (!s->surfaces[i]) goto fail;
 
   s->cancelled = dispatch_semaphore_create(0);
   s->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, s->token, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -620,7 +623,7 @@ int siberia_subscriber_acquire(siberia_subscriber *s, siberia_frame *frame) {
     uint64_t latest = atomic_load(&c->latest), sequence = latest >> SLOT_BITS;
     if (!latest || sequence == s->last) return SIBERIA_NO_NEW_FRAME;
     int slot = (int)(latest & ((1u << SLOT_BITS) - 1));
-    if (slot >= (int)c->slot_count) return SIBERIA_ERR_SYSTEM;
+    if (slot >= (int)s->slot_count) return SIBERIA_ERR_SYSTEM;
 #ifdef SIBERIA_TEST_YIELD
     sched_yield(); /* widens the race the recheck below exists to catch */
 #endif
@@ -657,5 +660,5 @@ void siberia_subscriber_report_refresh(siberia_subscriber *s, uint64_t next_refr
   if (s) atomic_store_explicit(&s->me->next_refresh_ns, next_refresh_ns, memory_order_relaxed);
 }
 
-int siberia_subscriber_slot_count(const siberia_subscriber *s) { return s && s->ctl ? (int)s->ctl->slot_count : 0; }
-IOSurfaceRef siberia_subscriber_surface(const siberia_subscriber *s, int slot) { return s && s->ctl && slot >= 0 && slot < (int)s->ctl->slot_count ? s->surfaces[slot] : NULL; }
+int siberia_subscriber_slot_count(const siberia_subscriber *s) { return s && s->ctl ? (int)s->slot_count : 0; }
+IOSurfaceRef siberia_subscriber_surface(const siberia_subscriber *s, int slot) { return s && s->ctl && slot >= 0 && slot < (int)s->slot_count ? s->surfaces[slot] : NULL; }
