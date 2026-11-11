@@ -38,14 +38,15 @@ def publish_child():
 def main():
     child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "child"], stdout=subprocess.PIPE, text=True)
     assert child.stdout.readline().strip() == "ready"
-    sub = None
+    sub = err = None
     for _ in range(100):
         try:
             sub = sv.Subscriber(NAME)
             break
-        except sv.Error:
+        except sv.Error as e:
+            err = e
             time.sleep(0.02)
-    assert sub, "could not connect"
+    assert sub, "could not connect: %s" % err
     assert sub.format()[:2] == (1920, 1080), sub.format()
     meta = sub.meta()
     assert meta["app"] == "pytest" and meta["tag"] == "pattern" and meta["color_space"] == 1, meta
