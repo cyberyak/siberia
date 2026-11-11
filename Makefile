@@ -30,6 +30,11 @@ build/test_cv: test/test_cv.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -o $@
 build/test_audio: test/test_audio.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -o $@
+AUDIO_SOURCES = test/test_audio.c src/siberia_audio.c src/siberia.c include/siberia_audio.h include/siberia.h src/internal.h
+build/test_audio_yield: $(AUDIO_SOURCES) | build
+	$(CC) $(CFLAGS) -DSIBERIA_AUDIO_TEST_YIELD test/test_audio.c src/siberia_audio.c src/siberia.c $(FRAMEWORKS) -o $@
+build/test_audio_broken: $(AUDIO_SOURCES) | build
+	$(CC) $(CFLAGS) -DSIBERIA_AUDIO_TEST_YIELD -DSIBERIA_AUDIO_TEST_NO_RECHECK test/test_audio.c src/siberia_audio.c src/siberia.c $(FRAMEWORKS) -o $@
 build/test_deck: test/test_deck.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -lm -o $@
 build/test_stagelinq: test/test_stagelinq.c build/libsiberia.a
@@ -40,18 +45,25 @@ build/test_cv_yield: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
 build/test_cv_broken: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD -DSIBERIA_CV_TEST_NO_RECHECK test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
-test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken
+test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
 	build/test_siberia
 	build/test_yield stress
 	build/test_broken expect-tears
 	build/test_cv
 	build/test_audio
+	build/test_audio_yield stress
+	build/test_audio_broken expect-tears
 	build/test_deck
 	build/test_stagelinq
 	build/test_cv_yield stress
 	build/test_cv_broken expect-tears
 	test/test_cv_osc.sh
-.PHONY: all test
+# Just the audio tests, with the yield and broken builds.
+test-audio: build/test_audio build/test_audio_yield build/test_audio_broken
+	build/test_audio
+	build/test_audio_yield stress
+	build/test_audio_broken expect-tears
+.PHONY: all test test-audio
 build/bench: tools/bench.m build/libsiberia.a
 	$(CC) -O2 -Iinclude -fobjc-arc tools/bench.m build/libsiberia.a $(FRAMEWORKS) -framework Foundation -framework Metal -o $@
 build/pattern: tools/pattern.c build/libsiberia.a

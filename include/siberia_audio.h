@@ -24,7 +24,7 @@ extern "C" {
 #define SIBERIA_AUDIO_BLOCKS_MIN 16
 #define SIBERIA_AUDIO_BLOCKS_MAX 1024
 #define SIBERIA_AUDIO_BLOCKS_DEFAULT 64
-#define SIBERIA_AUDIO_READERS_MAX 8
+#define SIBERIA_AUDIO_READERS_MAX SIBERIA_MAX_SUBSCRIBERS /* readers per stream; the next gets SIBERIA_ERR_FULL */
 
 /* Fixed when the stream is created. A zero field takes its default. */
 typedef struct {
@@ -42,6 +42,33 @@ typedef struct {
   uint64_t skipped;   /* blocks missed since the previous read; 0 unless the reader fell behind */
 } siberia_audio_block;
 
+/* What one reader has seen. A block the publisher wrote late is one whose time_ns is more than
+ * one and a half block durations after the block before it. */
+typedef struct {
+  uint64_t read;            /* blocks returned */
+  uint64_t skipped;         /* blocks missed because the reader was a ring behind */
+  uint64_t late;            /* blocks read that the publisher wrote late */
+  uint64_t first_sequence;  /* the first block returned; 0 before any */
+  uint64_t last_sequence;   /* the newest block returned */
+  uint64_t published;       /* blocks written from first_sequence up to now; read + skipped + still unread */
+} siberia_audio_counts;
+
+/* One reader as the publisher sees it. */
+typedef struct {
+  uint32_t pid;
+  uint64_t cursor;        /* the sequence it wants next */
+  uint64_t last_read_ns;  /* siberia_now_ns of its last successful read; 0 if none */
+  uint64_t read, skipped, late;
+} siberia_audio_reader_counts;
+
+typedef struct {
+  uint64_t blocks_written;
+  uint64_t late_blocks;  /* blocks written with a time_ns gap over one and a half blocks */
+  int readers;           /* how many entries of reader[] are filled */
+  uint64_t read, skipped; /* summed over the connected readers */
+  siberia_audio_reader_counts reader[SIBERIA_AUDIO_READERS_MAX];
+} siberia_audio_publisher_counts;
+
 typedef struct siberia_audio_publisher siberia_audio_publisher;
 typedef struct siberia_audio_reader siberia_audio_reader;
 
@@ -56,6 +83,8 @@ void siberia_audio_destroy(siberia_audio_publisher *p);
 int siberia_audio_write(siberia_audio_publisher *p, const float *frames, uint32_t count, uint64_t time_ns);
 /* How many readers are connected. */
 int siberia_audio_readers(const siberia_audio_publisher *p);
+/* Counts for the whole stream and for each connected reader. Reads shared memory only. */
+void siberia_audio_publisher_stats(const siberia_audio_publisher *p, siberia_audio_publisher_counts *out);
 
 /* ---- Reading ---- */
 
@@ -66,6 +95,9 @@ void siberia_audio_format_of(const siberia_audio_reader *r, siberia_audio_format
  * SIBERIA_OK with *info filled in; SIBERIA_NO_NEW_FRAME when caught up; SIBERIA_CLOSED if the
  * publisher has gone. The first read starts at the oldest block still in the ring. */
 int siberia_audio_read(siberia_audio_reader *r, float *out, uint32_t capacity_frames, siberia_audio_block *info);
+
+/* This reader's counts since it connected. */
+int siberia_audio_stats(const siberia_audio_reader *r, siberia_audio_counts *out);
 
 /* Streams on this Mac, for this user. Returns how many names were written. */
 int siberia_audio_list(siberia_stream_info *out, int max);

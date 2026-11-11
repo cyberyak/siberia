@@ -9,6 +9,7 @@
 #include <servers/bootstrap.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -30,11 +31,16 @@ typedef struct {
   uint32_t stride, slots_offset;
   int32_t pid;
   _Alignas(CACHE_LINE) _Atomic uint64_t head;
+  _Alignas(CACHE_LINE) _Atomic uint64_t late; /* blocks written late; publisher only */
 } header;
 
+/* One cache line per reader. pid is the publisher's (0: free); the rest is written by the reader
+ * and only read by the publisher, so readers never share a line with each other or with head. */
 typedef struct {
-  _Alignas(CACHE_LINE) _Atomic uint32_t pid; /* 0: free */
+  _Alignas(CACHE_LINE) _Atomic uint32_t pid;
+  _Atomic uint64_t cursor, last_read_ns, read, skipped, late;
 } reader_entry;
+_Static_assert(sizeof(reader_entry) == CACHE_LINE, "one reader, one cache line");
 
 typedef struct {
   _Alignas(CACHE_LINE) header h;
@@ -80,6 +86,7 @@ struct siberia_audio_publisher {
   size_t size;
   uint32_t stride, blocks, frames, channels;
   uint64_t head; /* this thread's copy of h->head */
+  uint64_t last_time, late_ns, late; /* previous block's time_ns, the late threshold, late count */
   mach_port_t memory, service;
   dispatch_queue_t queue;
   dispatch_source_t source;
@@ -94,7 +101,8 @@ struct siberia_audio_reader {
   size_t size;
   uint32_t stride, blocks, frames, channels;
   uint64_t cursor; /* the sequence wanted next; 0 before the first read */
-  uint64_t skipped;
+  uint64_t skipped; /* pending, reported by the next read */
+  uint64_t total_read, total_skipped, total_late, first, last, last_time, late_ns;
   mach_port_t service, token;
   dispatch_source_t source;
   dispatch_semaphore_t cancelled;
@@ -106,6 +114,12 @@ static size_t pages(size_t n) { return (n + vm_page_size - 1) / vm_page_size * v
 static slot *slot_at(void *h, uint32_t offset, uint32_t stride, uint64_t seq, uint32_t blocks) {
   return (slot *)((char *)h + offset + (size_t)((seq - 1) % blocks) * stride);
 }
+#ifdef SIBERIA_AUDIO_TEST_YIELD
+#define TEST_YIELD() sched_yield() /* widens the race the sequence recheck exists to catch */
+#else
+#define TEST_YIELD() ((void)0)
+#endif
+static uint64_t late_threshold(uint32_t frames, uint32_t rate) { return (uint64_t)frames * 1500000000ull / rate; } /* 1.5 blocks */
 static float *slot_data(slot *s) { return (float *)(s + 1); }
 
 static void *map_block(mach_port_t memory, size_t size) {
@@ -158,7 +172,9 @@ static void answer_connect(siberia_audio_publisher *p, connect_msg *in) {
   /* Tells us when this reader's token dies, by closing or by crashing. It's the only cleanup path. */
   if (status == SIBERIA_OK && mach_port_request_notification(mach_task_self(), token, MACH_NOTIFY_DEAD_NAME, 1, p->service, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous) != KERN_SUCCESS) status = SIBERIA_ERR_SYSTEM;
   if (status == SIBERIA_OK) {
-    atomic_store(&((prefix *)p->h)->readers[reader].pid, (uint32_t)in->pid);
+    reader_entry *e = &((prefix *)p->h)->readers[reader];
+    atomic_store(&e->cursor, 0); atomic_store(&e->last_read_ns, 0); atomic_store(&e->read, 0); atomic_store(&e->skipped, 0); atomic_store(&e->late, 0);
+    atomic_store(&e->pid, (uint32_t)in->pid);
     p->tokens[reader] = token;
   } else mach_port_deallocate(mach_task_self(), token);
 
@@ -223,6 +239,7 @@ int siberia_audio_create(const char *name, const siberia_audio_format *f, siberi
   p->h->blocks = p->blocks;
   p->h->stride = p->stride;
   p->h->slots_offset = (uint32_t)sizeof(prefix);
+  p->late_ns = late_threshold(p->frames, fmt.sample_rate);
   if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &p->service) != KERN_SUCCESS) goto fail;
   if (mach_port_insert_right(task, p->service, p->service, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) goto fail;
   snprintf(p->service_name, sizeof p->service_name, "com.cyberyak.siberia-audio.%d.%u.%llu", getpid(), atomic_fetch_add(&counter, 1), siberia_now_ns());
@@ -277,6 +294,8 @@ int siberia_audio_write(siberia_audio_publisher *p, const float *frames, uint32_
   atomic_store_explicit(&s->time_ns, time_ns, memory_order_relaxed);
   atomic_store_explicit(&s->seq, n, memory_order_release);
   atomic_store_explicit(&p->h->head, n, memory_order_release);
+  if (n > 1 && time_ns > p->last_time && time_ns - p->last_time > p->late_ns) atomic_store_explicit(&p->h->late, ++p->late, memory_order_relaxed);
+  p->last_time = time_ns;
   p->head = n;
   return SIBERIA_OK;
 }
@@ -285,6 +304,24 @@ int siberia_audio_readers(const siberia_audio_publisher *p) {
   int n = 0;
   if (p) for (int r = 0; r < SIBERIA_AUDIO_READERS_MAX; r++) n += atomic_load(&((prefix *)p->h)->readers[r].pid) != 0;
   return n;
+}
+
+void siberia_audio_publisher_stats(const siberia_audio_publisher *p, siberia_audio_publisher_counts *out) {
+  if (!out) return;
+  memset(out, 0, sizeof *out);
+  if (!p) return;
+  out->blocks_written = atomic_load(&p->h->head);
+  out->late_blocks = atomic_load(&p->h->late);
+  for (int i = 0; i < SIBERIA_AUDIO_READERS_MAX; i++) {
+    reader_entry *e = &((prefix *)p->h)->readers[i];
+    uint32_t pid = atomic_load(&e->pid);
+    if (!pid) continue;
+    siberia_audio_reader_counts *s =&out->reader[out->readers++];
+    s->pid = pid;
+    s->cursor = atomic_load(&e->cursor); s->last_read_ns = atomic_load(&e->last_read_ns);
+    s->read = atomic_load(&e->read); s->skipped = atomic_load(&e->skipped); s->late = atomic_load(&e->late);
+    out->read += s->read; out->skipped += s->skipped;
+  }
 }
 
 /* ---- Reader ---- */
@@ -339,6 +376,7 @@ int siberia_audio_connect(const char *name, siberia_audio_reader **out) {
   r->frames = r->h->frames; r->channels = r->h->channels; r->blocks = r->h->blocks; r->stride = r->h->stride;
   if (r->h->slots_offset + (size_t)r->stride * r->blocks > r->size || in.connected.reader < 0 || in.connected.reader >= SIBERIA_AUDIO_READERS_MAX) goto fail;
   r->me = &((prefix *)r->h)->readers[in.connected.reader];
+  r->late_ns = late_threshold(r->frames, r->h->sample_rate);
 
   r->cancelled = dispatch_semaphore_create(0);
   r->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, r->token, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -390,17 +428,44 @@ int siberia_audio_read(siberia_audio_reader *r, float *out, uint32_t capacity_fr
     /* Block head + 1 may be rewriting the slot of head + 1 - blocks, so at most blocks - 1 are safe. */
     if (head + 1 - r->cursor >= r->blocks) { r->skipped += head - r->cursor; r->cursor = head; }
     slot *s = slot_at(r->h, r->h->slots_offset, r->stride, r->cursor, r->blocks);
+#ifndef SIBERIA_AUDIO_TEST_NO_RECHECK
     if (atomic_load_explicit(&s->seq, memory_order_acquire) != r->cursor) continue; /* overwritten: look again */
+#endif
     memcpy(out, slot_data(s), (size_t)r->frames * r->channels * sizeof(float));
+    TEST_YIELD();
     uint64_t time_ns = atomic_load_explicit(&s->time_ns, memory_order_relaxed);
+#ifndef SIBERIA_AUDIO_TEST_NO_RECHECK
     atomic_thread_fence(memory_order_acquire);
     if (atomic_load_explicit(&s->seq, memory_order_relaxed) != r->cursor) continue; /* torn: it was overwritten during the copy */
-    info->sequence = r->cursor++;
+#endif
+    uint64_t sequence = r->cursor++;
+    info->sequence = sequence;
     info->time_ns = time_ns;
     info->frames = r->frames;
     info->skipped = r->skipped;
+    if (!r->first) r->first = sequence;
+    if (r->last && r->last == sequence - 1 && time_ns > r->last_time && time_ns - r->last_time > r->late_ns) r->total_late++;
+    r->last = sequence; r->last_time = time_ns;
+    r->total_read++; r->total_skipped += r->skipped;
     r->skipped = 0;
+    atomic_store_explicit(&r->me->cursor, r->cursor, memory_order_relaxed);
+    atomic_store_explicit(&r->me->last_read_ns, siberia_now_ns(), memory_order_relaxed);
+    atomic_store_explicit(&r->me->read, r->total_read, memory_order_relaxed);
+    atomic_store_explicit(&r->me->skipped, r->total_skipped, memory_order_relaxed);
+    atomic_store_explicit(&r->me->late, r->total_late, memory_order_relaxed);
     return SIBERIA_OK;
   }
   return SIBERIA_NO_NEW_FRAME;
+}
+
+int siberia_audio_stats(const siberia_audio_reader *r, siberia_audio_counts *out) {
+  if (!r || !out) return SIBERIA_ERR_ARGUMENT;
+  uint64_t head = atomic_load(&r->h->head);
+  out->read = r->total_read;
+  out->skipped = r->total_skipped;
+  out->late = r->total_late;
+  out->first_sequence = r->first;
+  out->last_sequence = r->last;
+  out->published = r->first && head >= r->first ? head - r->first + 1 : 0;
+  return SIBERIA_OK;
 }
