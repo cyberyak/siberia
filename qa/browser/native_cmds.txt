@@ -1,50 +1,18 @@
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
+clang -std=c11 -O2 -Iinclude -DSIBERIA_TEST_YIELD test/test_siberia.c src/siberia.c -framework CoreFoundation -framework IOSurface -o build/test_yield
+build/test_yield stress
+build/test_yield stress
+build/test_yield stress
+build/test_yield stress
+build/test_yield stress
+build/test_yield stress
+build/test_yield stress
+build/test_yield stress
+cd /tmp/sibbase && clang -std=c11 -O2 -Iinclude -DSIBERIA_TEST_YIELD test/test_siberia.c src/siberia.c -framework CoreFoundation -framework IOSurface -o build/test_yield
+cd /tmp/sibbase && build/test_yield stress
+cd /tmp/sibbase && build/test_yield stress
+cd /tmp/sibbase && build/test_yield stress
+cd /tmp/sibbase && build/test_yield stress
+cd /tmp/sibbase && build/test_yield stress
+cd /tmp/sibbase && build/test_yield stress
+cd /tmp/sibbase && build/test_yield stress
+cd /tmp/sibbase && build/test_yield stress
