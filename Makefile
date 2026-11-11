@@ -45,7 +45,7 @@ build/test_cv_yield: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
 build/test_cv_broken: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD -DSIBERIA_CV_TEST_NO_RECHECK test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
-test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
+test: all build/test_bridge build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
 	build/test_siberia
 	build/test_yield stress
 	build/test_broken expect-tears
@@ -58,6 +58,7 @@ test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_b
 	build/test_cv_yield stress
 	build/test_cv_broken expect-tears
 	test/test_cv_osc.sh
+	build/test_bridge
 # Just the audio tests, with the yield and broken builds.
 test-audio: build/test_audio build/test_audio_yield build/test_audio_broken
 	build/test_audio
