@@ -43,10 +43,12 @@ def follower():
         # PORTS: the master's list arrives through on_ports, with the unknown kind kept as a number in JSON
         b.ports([{"direction": "in", "kind": "stream", "name": "main", "project": "t", "status": "stale"}], "Py follower")
         end = time.time() + 3
-        while time.time() < end and not got:
+        # the master first announces an empty list (after HELLO), then the real one: a change is a new event
+        while time.time() < end and not any(i["ports"] for _, i in got):
             list(b.events(50))
-        assert got and got[0][0] == peer["sender_id"], got
-        info = got[0][1]
+        full = [(s, i) for s, i in got if i["ports"]]
+        assert full and full[0][0] == peer["sender_id"], got
+        info = full[0][1]
         assert info["state"] == "Py master · cue 1", info
         assert info["ports"][0] == {"direction": "out", "kind": "stream", "name": "main", "project": "t", "tag": "", "status": "live"}, info
         assert info["ports"][1]["kind"] == 23, info
