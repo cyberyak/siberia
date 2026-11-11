@@ -45,7 +45,7 @@ build/test_cv_yield: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
 build/test_cv_broken: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD -DSIBERIA_CV_TEST_NO_RECHECK test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
-test: all build/test_bridge build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
+test: all build/test_bridge build/test_osc_listen build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
 	build/test_siberia
 	build/test_yield stress
 	build/test_broken expect-tears
@@ -59,6 +59,7 @@ test: all build/test_bridge build/test_yield build/test_broken build/test_cv_yie
 	build/test_cv_broken expect-tears
 	test/test_cv_osc.sh
 	build/test_bridge
+	build/test_osc_listen
 # Just the audio tests, with the yield and broken builds.
 test-audio: build/test_audio build/test_audio_yield build/test_audio_broken
 	build/test_audio
@@ -82,8 +83,8 @@ bench-audio: build/audio-bench
 soak-audio: build/audio-bench
 	build/audio-bench soak
 .PHONY: bench-audio soak-audio
-build/cv-osc: tools/cv_osc.c build/libsiberia.a
-	$(CC) $(CFLAGS) tools/cv_osc.c build/libsiberia.a $(FRAMEWORKS) -o $@
+build/cv-osc: tools/cv_osc.c tools/osc_listen.h build/libsiberia.a build/libsiberia_bus.a
+	$(CC) $(CFLAGS) tools/cv_osc.c build/libsiberia.a build/libsiberia_bus.a $(FRAMEWORKS) -o $@
 # The binding, under plain Node. It uses the Electron test's Node and build.
 NODE = experiments/electron-test/.tools/node-v26.13.0-darwin-arm64/bin/node
 test-binding:
@@ -125,8 +126,11 @@ build/siberia_bridge.o: src/siberia_bridge.c include/siberia_bridge.h include/si
 	$(CC) $(CFLAGS) -c $< -o $@
 build/test_bridge: test/test_bridge.c build/siberia_bridge.o build/libsiberia_bus.a
 	$(CC) $(CFLAGS) test/test_bridge.c build/siberia_bridge.o build/libsiberia_bus.a -o $@
-build/bus-bridge: tools/bus_bridge.c build/siberia_bridge.o build/libsiberia_bus.a
+build/bus-bridge: tools/bus_bridge.c tools/osc_listen.h build/siberia_bridge.o build/libsiberia_bus.a
 	$(CC) $(CFLAGS) -Wno-deprecated-declarations tools/bus_bridge.c build/siberia_bridge.o build/libsiberia_bus.a -framework CoreMIDI -framework CoreFoundation -o $@
-test-bridge: build/test_bridge build/bus-bridge
+build/test_osc_listen: test/test_osc_listen.c tools/osc_listen.h build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_osc_listen.c build/libsiberia_bus.a -o $@
+test-bridge: build/test_bridge build/bus-bridge build/test_osc_listen
 	build/test_bridge
+	build/test_osc_listen
 .PHONY: test-bridge
