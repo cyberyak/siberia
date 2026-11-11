@@ -59,6 +59,7 @@ def _lib():
     lib.sbus_map_json.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t]
     lib.sbus_map_own.argtypes = [C.c_void_p, C.c_int, C.c_uint32]
     lib.sbus_map_remote_edits.argtypes = [C.c_void_p, C.c_int]
+    lib.sbus_map_apply_text.argtypes = [C.c_void_p, C.c_char_p, C.POINTER(C.c_uint32)]
     lib.sbus_map_send_text.argtypes = [C.c_void_p, C.c_uint64, C.c_char_p]
     lib.sbus_beat_at.argtypes = [C.c_void_p, C.c_uint64, C.POINTER(_Beat)]
     lib.sbus_clock_set.argtypes = [C.c_void_p, C.c_double, C.c_double, C.c_int, C.c_int, C.c_int, C.c_char_p]
@@ -163,6 +164,13 @@ class Bus:
         Returns the seq (the ACK arrives as an ACK event), or None."""
         seq = self._l.sbus_map_send_text(self._b, owner, text.encode())
         return None if seq < 0 else seq
+
+    def map_apply(self, text):
+        """The owner's own edit, same text as map_set. Returns (status, id): status is an ACK status
+        (1 done, 2 unknown, 5 malformed), -1 if this app is not the owner."""
+        rid = C.c_uint32(0)
+        st = self._l.sbus_map_apply_text(self._b, text.encode(), C.byref(rid))
+        return st, rid.value
 
     def beat(self, local_ns=None):
         bt = _Beat()

@@ -1,6 +1,7 @@
 // Bus MAP family codec and tables. See include/siberia_map.h and docs/bus-spec.md.
 #include "siberia_map.h"
 
+#include <math.h>
 #include <string.h>
 
 // ---- little-endian helpers ----
@@ -84,6 +85,33 @@ static void normalise(sbm_mapping* m) {
     m->dst.project[SBM_NAME_MAX] = m->dst.tag[SBM_NAME_MAX] = m->dst.key[SBM_KEY_MAX] = 0;
 }
 
+
+// Untrusted input: strict UTF-8 (no overlongs, surrogates or > U+10FFFF), finite numbers, sane level.
+static int sbm_utf8_ok(const char* s) {
+    const uint8_t* p = (const uint8_t*)s;
+    while (*p) {
+        if (*p < 0x80) { p++; continue; }
+        int n = *p >= 0xF0 ? 3 : *p >= 0xE0 ? 2 : *p >= 0xC2 ? 1 : -1;
+        if (n < 0 || *p > 0xF4) return 0;
+        uint32_t c = *p & (0x3F >> n);
+        for (int i = 1; i <= n; i++) { if ((p[i] & 0xC0) != 0x80) return 0; c = (c << 6) | (p[i] & 0x3F); }
+        if ((n == 2 && c < 0x800) || (n == 3 && (c < 0x10000 || c > 0x10FFFF)) || (c >= 0xD800 && c <= 0xDFFF)) return 0;
+        p += n + 1;
+    }
+    return 1;
+}
+int sbm_valid_mapping(const sbm_mapping* m) {
+    const sbm_identity* ids[2] = { &m->src, &m->dst };
+    for (int i = 0; i < 2; i++) {
+        if (ids[i]->kind > SBM_KIND_CHANNEL) return 0;
+        if (!sbm_utf8_ok(ids[i]->project) || !sbm_utf8_ok(ids[i]->tag) || !sbm_utf8_ok(ids[i]->key)) return 0;
+    }
+    if (!isfinite(m->gain) || !isfinite(m->centre) || !isfinite(m->range)) return 0;
+    if ((m->src.kind == SBM_KIND_CHANNEL) != (m->dst.kind == SBM_KIND_CHANNEL)) return 0;  // a matrix row joins two channels
+    if (m->src.kind == SBM_KIND_CHANNEL && (!m->src.key[0] || !m->dst.key[0] || m->gain < 0.f || m->gain > SBM_LEVEL_MAX)) return 0;
+    return 1;
+}
+
 // ---- owner ----
 void sbm_table_init(sbm_table* t, uint32_t generation) {
     memset(t, 0, sizeof *t);
@@ -158,6 +186,7 @@ int sbm_encode_page(const sbm_table* t, int page, size_t payload_max, uint8_t* o
 int sbm_apply_set(sbm_table* t, const sbm_set* s, uint32_t* id_out) {
     if (!t->remote_edits) return SBM_ACK_REFUSED;
     if (s->op > SBM_OP_ENABLE) return SBM_ACK_MALFORMED;
+    if ((s->op == SBM_OP_ADD || s->op == SBM_OP_CHANGE) && !sbm_valid_mapping(&s->m)) return SBM_ACK_MALFORMED;
     if (s->op == SBM_OP_ADD) {
         sbm_mapping m = s->m;
         m.state = SBM_LIVE;
@@ -225,6 +254,7 @@ int sbm_decode_set(const uint8_t* p, size_t len, sbm_set* s) {
     if (!(k = get_identity(p + n, len - n, &s->m.src))) return -1; n += k;
     if (!(k = get_identity(p + n, len - n, &s->m.dst))) return -1; n += k;
     if (s->op > SBM_OP_ENABLE) return -1;
+    if (s->op <= SBM_OP_CHANGE && !sbm_valid_mapping(&s->m)) return -1;
     normalise(&s->m);
     return 0;
 }

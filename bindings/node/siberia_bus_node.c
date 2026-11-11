@@ -77,6 +77,12 @@ static napi_value MapSet(napi_env env, napi_callback_info info) { /* (bus, owner
   napi_get_value_string_utf8(env, a[1], own, sizeof own, &n); napi_get_value_string_utf8(env, a[2], txt, sizeof txt, &n);
   return dbl(env, sbus_map_send_text(handle(env, a[0]), strtoull(own, NULL, 16), txt));
 }
+static napi_value MapApply(napi_env env, napi_callback_info info) { /* (bus, text) -> {"status":N,"id":N}; the owner's own edit; status is an ACK status, 5 for bad text, -1 if not the owner */
+  ARGS(2); char txt[1024] = ""; size_t n = 0; char js[64]; uint32_t id = 0;
+  if (napi_get_value_string_utf8(env, a[1], txt, sizeof txt, &n) != napi_ok || n >= sizeof txt - 1) return jstr(env, "{\"status\":5,\"id\":0}");
+  int st = sbus_map_apply_text(handle(env, a[0]), txt, &id);
+  snprintf(js, sizeof js, "{\"status\":%d,\"id\":%u}", st, id); return jstr(env, js);
+}
 static napi_value Beat(napi_env env, napi_callback_info info) { /* (bus) -> [tempo, beat, phase, bar, beatInBar, playing] or null */
   ARGS(1); sbus_beat bt; sbus *b = handle(env, a[0]);
   if (!sbus_beat_at(b, sbus_now_ns(), &bt) || !bt.have) return NULL;
@@ -138,7 +144,7 @@ static napi_value SendColours(napi_env env, napi_callback_info info) {
 #define FN(name, f) { name, NULL, f, NULL, NULL, NULL, napi_default, NULL }
 static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor d[] = {
-    FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("mapTable", MapTable), FN("mapOwn", MapOwn), FN("mapRemoteEdits", MapRemoteEdits), FN("mapSet", MapSet),FN("beat", Beat),
+    FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("mapTable", MapTable), FN("mapOwn", MapOwn), FN("mapRemoteEdits", MapRemoteEdits), FN("mapSet", MapSet), FN("mapApply", MapApply),FN("beat", Beat),
     FN("clockSet", ClockSet), FN("paramAdd", ParamAdd), FN("paramPublish", ParamPublish), FN("paramSet", ParamSet),
     FN("paramSubscribe", ParamSubscribe), FN("peerParam", PeerParam), FN("cueGo", CueGo), FN("nowNs", Now), FN("sendColours", SendColours),
     FN("ports", Ports), FN("peerPorts", PeerPorts),

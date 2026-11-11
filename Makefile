@@ -148,10 +148,12 @@ test-bus: build/test_bus build/bus-monitor build/libsiberia_bus.dylib build/test
 	build/test_bus_state udp
 	python3 bindings/python/test_bus.py
 	python3 bindings/python/test_state.py
+	python3 bindings/python/test_map.py
 test-bus-node: build/libsiberia_bus.a
 	$(MAKE) -s build/siberia_bus_node.node
 	node bindings/node/test.js build/siberia_bus_node.node
 	node bindings/node/test_state.js build/siberia_bus_node.node
+	node bindings/node/test_map.js build/siberia_bus_node.node
 NODE_INCLUDE ?= $(shell dirname $$(dirname $$(command -v node)))/include/node
 build/siberia_bus_node.node: bindings/node/siberia_bus_node.c build/libsiberia_bus.a
 	$(CC) -std=c11 -O2 -Wall -Wextra -Iinclude -I$(NODE_INCLUDE) -DNODE_GYP_MODULE_NAME=siberia_bus_node -bundle -undefined dynamic_lookup bindings/node/siberia_bus_node.c build/libsiberia_bus.a -o $@

@@ -1643,17 +1643,17 @@ int sbus_map_json(sbus *b, char *out, size_t size) {
 }
 
 /* MAP_SET from text, for bus-monitor and the bindings: "op=add|change|remove|enable [id=N] [enabled=0|1] [gain=F] [centre=F] [range=F]
- * [smooth=MS] [lost=hold|centre|zero] src=KIND|PROJECT|TAG|KEY dst=KIND|PROJECT|TAG|KEY", KIND = param|cv|feed|cue. Returns seq or -1. */
+ * [smooth=MS] [lost=hold|centre|zero] src=KIND|PROJECT|TAG|KEY dst=KIND|PROJECT|TAG|KEY", KIND = param|cv|feed|cue|channel. Returns seq or -1. */
 static int map_ident_parse(const char *v, sbm_identity *o) {
   char f[4][SBM_KEY_MAX + SBM_NAME_MAX + 8]; int n = 0; const char *s = v;
   while (n < 4) { const char *e = strchr(s, '|'); size_t l = e ? (size_t)(e - s) : strlen(s); if (l >= sizeof f[0]) return -1; memcpy(f[n], s, l); f[n][l] = 0; n++; if (!e) break; s = e + 1; }
   if (n != 4) return -1;
   memset(o, 0, sizeof *o);
-  o->kind = !strcmp(f[0], "param") ? SBM_KIND_PARAM : !strcmp(f[0], "cv") ? SBM_KIND_CV : !strcmp(f[0], "feed") ? SBM_KIND_FEED : !strcmp(f[0], "cue") ? SBM_KIND_CUE : (uint8_t)atoi(f[0]);
+  o->kind = !strcmp(f[0], "param") ? SBM_KIND_PARAM : !strcmp(f[0], "cv") ? SBM_KIND_CV : !strcmp(f[0], "feed") ? SBM_KIND_FEED : !strcmp(f[0], "cue") ? SBM_KIND_CUE : !strcmp(f[0], "channel") ? SBM_KIND_CHANNEL : (uint8_t)atoi(f[0]);
   snprintf(o->project, sizeof o->project, "%s", f[1]); snprintf(o->tag, sizeof o->tag, "%s", f[2]); snprintf(o->key, sizeof o->key, "%s", f[3]);
   return 0;
 }
-int sbus_map_send_text(sbus *b, uint64_t owner, const char *text) {
+static int map_text_parse(const char *text, sbm_set *out) {
   sbm_set s; memset(&s, 0, sizeof s); s.m.enabled = 1; s.m.gain = 1; s.m.range = 1;
   char *copy = strdup(text); if (!copy) return -1; int ok = 1, have_op = 0; char *sp = NULL;
   for (char *t = strtok_r(copy, " ", &sp); t && ok; t = strtok_r(NULL, " ", &sp)) {
@@ -1674,6 +1674,14 @@ int sbus_map_send_text(sbus *b, uint64_t owner, const char *text) {
     else if (!strcmp(k, "dst")) ok = map_ident_parse(v, &s.m.dst) == 0;
     else ok = 0;
   }
-  free(copy);
-  return ok && have_op ? sbus_map_send(b, owner, &s) : -1;
+  free(copy); *out = s;
+  return ok && have_op ? 0 : -1;
+}
+int sbus_map_send_text(sbus *b, uint64_t owner, const char *text) {
+  sbm_set s; return map_text_parse(text, &s) == 0 ? sbus_map_send(b, owner, &s) : -1;
+}
+/* The owner's own edit from text (same grammar as MAP_SET). Returns an SBM_ACK_* status, SBM_ACK_MALFORMED for bad text, -1 if not the owner. *id gets the row id. */
+int sbus_map_apply_text(sbus *b, const char *text, uint32_t *id) {
+  sbm_set s; uint32_t dummy = 0; if (map_text_parse(text, &s)) return SBM_ACK_MALFORMED;
+  return sbus_map_apply(b, &s, id ? id : &dummy);
 }

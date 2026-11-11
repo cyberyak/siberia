@@ -92,6 +92,38 @@ int main(void) {
   sbus_map_info(owner, &os);
   CHECK(os.count == 202, "owner has 202 (%d)", os.count);
 
+  // SIB-39: matrix rows (channel kind) published by the owner's text apply, seen by the peer < 1 s
+  { uint32_t g0 = os.generation; uint32_t rid = 0; uint64_t tm = sbus_now_ns();
+    CHECK(sbus_map_apply_text(owner, "op=add gain=0.5 src=channel|studio|main|in1 dst=channel|studio|main|out2", &rid) == SBM_ACK_DONE && rid, "matrix row applied");
+    CHECK(sbus_map_apply_text(owner, "op=add gain=1 src=channel|studio|main|in2 dst=channel|studio|main|out1", NULL) == SBM_ACK_DONE, "second matrix row");
+    sbus_map_info(owner, &os); CHECK(os.generation > g0, "generation bumped");
+    CHECK(wait_gen(viewer, os.generation, 204, 1000, &took), "viewer sees matrix rows");
+    printf("matrix rows seen after %.0f ms\n", ms_since(tm));
+    sbm_mapping row; int found = 0;
+    for (int i = 0; i < 204; i++) if (!sbus_map_get(viewer, i, &row) && row.id == rid) found = row.src.kind == SBM_KIND_CHANNEL && row.dst.kind == SBM_KIND_CHANNEL && row.gain == 0.5f && !strcmp(row.dst.key, "out2");
+    CHECK(found, "matrix row has kind, level and channels on the viewer");
+    // a viewer's MAP_SET changes a level: applied and acked
+    seq = sbus_map_send_text(viewer, 0, "op=change gain=0.25 src=channel|studio|main|in1 dst=channel|studio|main|out2"); t0 = sbus_now_ns(); ok = no = 0;
+    while (ms_since(t0) < 500) { if (sbus_cue_state(viewer, (uint32_t)seq, &ex, &ok, &no) == 1) break; usleep(200); }
+    CHECK(ok == 1, "matrix level change acked");
+    const sbm_mapping *mine = NULL; sbm_mapping mm; for (int i = 0; i < 204; i++) if (!sbus_map_get(owner, i, &mm) && mm.id == rid) mine = &mm;
+    CHECK(mine && mine->gain == 0.25f, "owner applied the level");
+    // malformed edits are nacked: level out of range, a half matrix row, bad UTF-8, NaN
+    const char *bad[] = {
+      "op=add gain=99 src=channel|s|m|a dst=channel|s|m|b", "op=add gain=1 src=channel|s|m|a dst=param|s|m|b",
+      "op=add gain=1 src=param|s|m|\xff\xfe dst=param|s|m|b", "op=add gain=nan src=param|s|m|a dst=param|s|m|b",
+      "op=add gain=1 src=channel|s|m| dst=channel|s|m|b", "op=add gain=1 src=7|s|m|a dst=param|s|m|b" };
+    sbus_map_info(owner, &os); uint32_t gb = os.generation;
+    for (int i = 0; i < 6; i++) {
+      seq = sbus_map_send_text(viewer, 0, bad[i]); t0 = sbus_now_ns(); ok = no = 0; int bad_n = 0;
+      while (ms_since(t0) < 500) { sbus_cue_state(viewer, (uint32_t)seq, &ex, &ok, &no); if (ok || no) break; usleep(200); }
+      (void)bad_n;
+      CHECK(ok == 0, "malformed edit %d not applied", i);
+    }
+    CHECK(sbus_map_apply_text(owner, "op=add gain=99 src=channel|s|m|a dst=channel|s|m|b", NULL) == SBM_ACK_MALFORMED, "owner-side malformed status");
+    sbus_map_info(owner, &os); CHECK(os.generation == gb && os.count == 204, "malformed edits changed nothing");
+  }
+
   // a second owner stays a viewer
   sbus *second = open_peer(port, "Other", 0); usleep(500000);
   CHECK(sbus_map_own(second, 1, 0) == -1, "second owner refused");

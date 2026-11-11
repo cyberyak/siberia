@@ -233,6 +233,7 @@ int sbus_map_apply(sbus *b, const sbm_set *s, uint32_t *id);      /* owner's own
 int sbus_map_send(sbus *b, uint64_t owner, const sbm_set *s);      /* viewer: acknowledged MAP_SET to the owner (0 = the known one); seq or -1; poll sbus_cue_state(seq) */
 /* Same from text: "op=add|change|remove|enable [id=N] [enabled=0|1] [gain=F] [centre=F] [range=F] [smooth=MS] [lost=hold|centre|zero]
  * src=KIND|PROJECT|TAG|KEY dst=KIND|PROJECT|TAG|KEY", KIND param|cv|feed|cue. Returns the seq or -1. */
+int sbus_map_apply_text(sbus *b, const char *text, uint32_t *id);    /* owner: edit from text, returns SBM_ACK_* (5 on bad text), -1 if not the owner */
 int sbus_map_send_text(sbus *b, uint64_t owner, const char *text);
 int sbus_map_info(sbus *b, sbus_map_status *out);
 int sbus_map_get(sbus *b, int index, sbm_mapping *out);            /* 0 ok, -1 out of range */

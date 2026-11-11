@@ -21,8 +21,10 @@
 #define SBM_MAX_ENTRIES 512
 #define SBM_ENTRY_MAX (24 + 2 * (1 + 1 + SBM_NAME_MAX + 1 + SBM_NAME_MAX + 1 + SBM_KEY_MAX))  // 378
 #define SBM_SET_MIN 36
+#define SBM_LEVEL_MAX 16.0f  // a matrix level above this is malformed
 
-enum { SBM_KIND_PARAM = 0, SBM_KIND_CV = 1, SBM_KIND_FEED = 2, SBM_KIND_CUE = 3 };
+enum { SBM_KIND_PARAM = 0, SBM_KIND_CV = 1, SBM_KIND_FEED = 2, SBM_KIND_CUE = 3,
+       SBM_KIND_CHANNEL = 4 };  // matrix row: src and dst are both channels, gain is the level
 enum { SBM_LIVE = 0, SBM_AWAY = 1, SBM_HIDDEN = 2, SBM_REMOVED = 3 };
 enum { SBM_LOST_HOLD = 0, SBM_LOST_CENTRE = 1, SBM_LOST_ZERO = 2 };
 enum { SBM_OP_ADD = 0, SBM_OP_CHANGE = 1, SBM_OP_REMOVE = 2, SBM_OP_ENABLE = 3 };
@@ -86,6 +88,7 @@ int sbm_encode_page(const sbm_table* t, int page, size_t payload_max, uint8_t* o
 // and *id_out is the mapping's id. Entries are hidden or removed by state, never deleted,
 // so viewers can show "removed" until the next generation; sbm_table_compact drops them.
 int sbm_apply_set(sbm_table* t, const sbm_set* s, uint32_t* id_out);
+int sbm_valid_mapping(const sbm_mapping* m);  // 1 if the identities are UTF-8, numbers finite, a matrix row well formed
 void sbm_table_compact(sbm_table* t);
 
 // MAP_SET codec; decode returns 0, or -1 when malformed.
