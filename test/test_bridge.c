@@ -51,7 +51,9 @@ static int wait_vrs_value(int index, float want, int ms) {
 }
 
 static void test_rules_parse(void) {
-  sbr *x = sbr_create(br_bus);
+  sbus_config xc = {.app = "x", .name = "X", .project = "t", .tag = "", .port = (uint16_t)(47000 + getpid() % 500), .no_shm = 1};
+  sbus *xb = sbus_open(&xc); /* its own bus: a second sbr on br_bus would describe its parameters twice */
+  sbr *x = sbr_create(xb);
   char err[200];
   const char *good[] = { "# comment", "", "osc /a/b => param vrs x", "osc /a/b => param vrs x 10 20", "osc /go => cue vrs scene.1",
     "midi cc 1 => param vrs x", "midi cc 7 ch 3 => param vrs x -1 1", "midi note 36 => cue vrs scene.2", "midi note 36 ch 16 => cue vrs s",
@@ -64,6 +66,7 @@ static void test_rules_parse(void) {
   for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(sbr_add_rule(x, bad[i], err, sizeof err) == -1 && err[0], "bad rule accepted `%s`", bad[i]);
   CHECK(sbr_load(x, "/nonexistent/map.txt", err, sizeof err) == -1, "missing file");
   sbr_destroy(x);
+  sbus_close(xb);
 }
 
 int main(void) {
@@ -215,9 +218,6 @@ int main(void) {
   int ok = 0;
   sbus_param_subscribe(vrs_bus, bridge_id, 30); /* what bus-monitor does */
   for (int i = 0; i < 400 && !ok; i++) { if (i % 50 == 0) { n = osc_make(pkt, "/nope", 'f', 0.5); sbr_osc_in(br, pkt, (size_t)n); } pump(10); ok = sbus_peer_param(vrs_bus, bridge_id, "osc_in", &v) == 0 && v >= 5; }
-  { float rl = -1; int r1 = sbus_peer_param(vrs_bus, bridge_id, "rules", &rl); sbus_peer_info pi[8]; int np = sbus_peers(vrs_bus, pi, 8);
-    for (int k = 0; k < np; k++) printf("peer %s params %d\n", pi[k].app, pi[k].param_count);
-    printf("rules ret %d val %g\n", r1, (double)rl); }
   CHECK(ok, "bridge counters not visible to other peers (osc_in=%g)", (double)v);
 
   /* A target that is not on the bus is counted, not an error. */
