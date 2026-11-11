@@ -1,0 +1,93 @@
+/* Node/Electron binding for the Siberia Bus (N-API; thin: events and peers come as JSON strings).
+ * Build: make build/siberia_bus_node.node. Wrapped by index.js. */
+#include <node_api.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "siberia_bus.h"
+
+#define ARGS(n) size_t argc = n; napi_value a[n]; napi_get_cb_info(env, info, &argc, a, NULL, NULL)
+
+static sbus *handle(napi_env env, napi_value v) {
+  void *p = NULL; napi_get_value_external(env, v, &p); return (sbus *)p;
+}
+static double num(napi_env env, napi_value v) { double d = 0; napi_get_value_double(env, v, &d); return d; }
+static int32_t i32(napi_env env, napi_value v) { int32_t d = 0; napi_get_value_int32(env, v, &d); return d; }
+static void str(napi_env env, napi_value v, char *out, size_t n) { size_t l = 0; napi_get_value_string_utf8(env, v, out, n, &l); }
+static napi_value dbl(napi_env env, double d) { napi_value r; napi_create_double(env, d, &r); return r; }
+/* ids travel as 16-digit hex strings, like the spec's JSON */
+static uint64_t id64(napi_env env, napi_value v) { char s[32] = {0}; str(env, v, s, sizeof s); return strtoull(s, NULL, 16); }
+static napi_value jstr(napi_env env, const char *s) { napi_value r; napi_create_string_utf8(env, s, NAPI_AUTO_LENGTH, &r); return r; }
+static napi_value prop(napi_env env, napi_value o, const char *k) { napi_value r; napi_get_named_property(env, o, k, &r); return r; }
+
+static napi_value Open(napi_env env, napi_callback_info info) {
+  ARGS(1);
+  char app[64] = "", name[64] = "", project[64] = "", tag[64] = "";
+  str(env, prop(env, a[0], "app"), app, 64); str(env, prop(env, a[0], "name"), name, 64);
+  str(env, prop(env, a[0], "project"), project, 64); str(env, prop(env, a[0], "tag"), tag, 64);
+  sbus_config cfg = {.app = app, .name = name, .project = project, .tag = tag,
+                     .port = (uint16_t)i32(env, prop(env, a[0], "port")), .clock_rank = (uint8_t)i32(env, prop(env, a[0], "clockRank")),
+                     .roles = (uint32_t)i32(env, prop(env, a[0], "roles")), .auto_ack = 1};
+  sbus *b = sbus_open(&cfg);
+  if (!b) { napi_throw_error(env, NULL, "cannot open the Siberia Bus"); return NULL; }
+  napi_value r; napi_create_external(env, b, NULL, NULL, &r); return r;
+}
+static napi_value Close(napi_env env, napi_callback_info info) { ARGS(1); sbus_close(handle(env, a[0])); return NULL; }
+static napi_value SenderId(napi_env env, napi_callback_info info) {
+  ARGS(1); char s[24]; snprintf(s, sizeof s, "%016llx", (unsigned long long)sbus_sender_id(handle(env, a[0]))); return jstr(env, s);
+}
+static napi_value Poll(napi_env env, napi_callback_info info) { /* (bus, timeoutMs) -> JSON string or null */
+  ARGS(2); sbus_event ev; char js[4096];
+  if (!sbus_poll(handle(env, a[0]), &ev, i32(env, a[1]))) return NULL;
+  sbus_event_json(&ev, js, sizeof js); return jstr(env, js);
+}
+static napi_value Peers(napi_env env, napi_callback_info info) {
+  ARGS(1); static char js[16384]; sbus_peers_json(handle(env, a[0]), js, sizeof js); return jstr(env, js);
+}
+static napi_value Beat(napi_env env, napi_callback_info info) { /* (bus) -> [tempo, beat, phase, bar, beatInBar, playing] or null */
+  ARGS(1); sbus_beat bt; sbus *b = handle(env, a[0]);
+  if (!sbus_beat_at(b, sbus_now_ns(), &bt) || !bt.have) return NULL;
+  napi_value arr; napi_create_array(env, &arr); double v[6] = {bt.tempo, bt.beat, bt.phase, bt.bar, bt.beat_in_bar, bt.playing};
+  for (uint32_t i = 0; i < 6; i++) napi_set_element(env, arr, i, dbl(env, v[i]));
+  return arr;
+}
+static napi_value ClockSet(napi_env env, napi_callback_info info) { /* (bus, tempo, beat, playing, newTimeline) */
+  ARGS(5); sbus_clock_set(handle(env, a[0]), num(env, a[1]), num(env, a[2]), i32(env, a[3]), i32(env, a[4]), 1, "node"); return NULL;
+}
+static napi_value ParamAdd(napi_env env, napi_callback_info info) { /* (bus, key, writable, min, max, def) */
+  ARGS(6); char key[64]; str(env, a[1], key, 64);
+  return dbl(env, sbus_param_add(handle(env, a[0]), key, key, "", "", SBUS_PARAM_FLOAT, i32(env, a[2]) ? SBUS_PF_WRITABLE : 0,
+                                 (float)num(env, a[3]), (float)num(env, a[4]), (float)num(env, a[5])));
+}
+static napi_value ParamPublish(napi_env env, napi_callback_info info) {
+  ARGS(3); return dbl(env, sbus_param_publish(handle(env, a[0]), i32(env, a[1]), (float)num(env, a[2])));
+}
+static napi_value ParamSet(napi_env env, napi_callback_info info) { /* (bus, targetHex, key, value, rampMs) */
+  ARGS(5); char key[64]; str(env, a[2], key, 64);
+  return dbl(env, sbus_param_set(handle(env, a[0]), id64(env, a[1]), key, (float)num(env, a[3]), (uint32_t)i32(env, a[4]), 1));
+}
+static napi_value ParamSubscribe(napi_env env, napi_callback_info info) {
+  ARGS(3); return dbl(env, sbus_param_subscribe(handle(env, a[0]), id64(env, a[1]), i32(env, a[2])));
+}
+static napi_value PeerParam(napi_env env, napi_callback_info info) { /* (bus, senderHex, key) -> number or null */
+  ARGS(3); char key[64]; float v; str(env, a[2], key, 64);
+  if (sbus_peer_param(handle(env, a[0]), id64(env, a[1]), key, &v) != 0) return NULL;
+  return dbl(env, v);
+}
+static napi_value CueGo(napi_env env, napi_callback_info info) { /* (bus, targetHex, key, atBeat, fadeMs) */
+  ARGS(5); char key[64]; str(env, a[2], key, 64);
+  return dbl(env, sbus_cue_send(handle(env, a[0]), SBUS_CUE_GO, id64(env, a[1]), key, "", num(env, a[3]), 0, 0, (uint32_t)i32(env, a[4]), 0, 0, 0, 0));
+}
+static napi_value Now(napi_env env, napi_callback_info info) { (void)info; return dbl(env, (double)sbus_now_ns()); }
+
+#define FN(name, f) { name, NULL, f, NULL, NULL, NULL, napi_default, NULL }
+static napi_value Init(napi_env env, napi_value exports) {
+  napi_property_descriptor d[] = {
+    FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("beat", Beat),
+    FN("clockSet", ClockSet), FN("paramAdd", ParamAdd), FN("paramPublish", ParamPublish), FN("paramSet", ParamSet),
+    FN("paramSubscribe", ParamSubscribe), FN("peerParam", PeerParam), FN("cueGo", CueGo), FN("nowNs", Now),
+  };
+  napi_define_properties(env, exports, sizeof d / sizeof d[0], d);
+  return exports;
+}
+NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)
