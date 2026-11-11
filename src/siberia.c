@@ -95,6 +95,7 @@ struct siberia_publisher {
   int max_readers;
   int writing;
   uint32_t next;
+  uint32_t slot_count; /* private copy: the shared block is subscriber-writable */
   uint64_t sequence;
   char path[1024];
   char name[SIBERIA_NAME_MAX + 1];
@@ -346,8 +347,9 @@ static int publisher_make(const char *name, const siberia_format *f, int max_sub
   p->ctl->generation = generation;
   if (meta) p->ctl->meta = *meta;
   else p->ctl->meta.color_space = f->color_space;
-  p->ctl->slot_count = (uint32_t)max_subscribers + 2;
-  for (uint32_t i = 0; i < p->ctl->slot_count; i++) if (!(p->surfaces[i] = make_surface(f))) goto fail;
+  p->slot_count = (uint32_t)max_subscribers + 2;
+  p->ctl->slot_count = p->slot_count;
+  for (uint32_t i = 0; i < p->slot_count; i++) if (!(p->surfaces[i] = make_surface(f))) goto fail;
   if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &p->service) != KERN_SUCCESS) goto fail;
   if (mach_port_insert_right(task, p->service, p->service, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) goto fail;
   snprintf(service, sizeof service, "com.cyberyak.siberia.%d.%u.%llu", getpid(), atomic_fetch_add(&counter, 1), siberia_now_ns());
@@ -428,7 +430,7 @@ int siberia_publisher_begin(siberia_publisher *p, siberia_frame *frame) {
   control_block *c = p->ctl;
   uint64_t latest = atomic_load(&c->latest);
   int current = latest ? (int)(latest & ((1u << SLOT_BITS) - 1)) : NO_SLOT;
-  uint32_t n = c->slot_count;
+  uint32_t n = p->slot_count;
   for (uint32_t step = 0; step < n; step++) {
     int slot = (int)((p->next + step) % n), taken = slot == current;
     /* Sequentially consistent with the subscriber's claim: see docs/protocol.md. */
@@ -481,8 +483,8 @@ void siberia_publisher_demand(siberia_publisher *p, siberia_demand *out) {
   if (fullRate) out->fps_milli = 0;
 }
 
-int siberia_publisher_slot_count(const siberia_publisher *p) { return p ? (int)p->ctl->slot_count : 0; }
-IOSurfaceRef siberia_publisher_surface(const siberia_publisher *p, int slot) { return p && slot >= 0 && slot < (int)p->ctl->slot_count ? p->surfaces[slot] : NULL; }
+int siberia_publisher_slot_count(const siberia_publisher *p) { return p ? (int)p->slot_count : 0; }
+IOSurfaceRef siberia_publisher_surface(const siberia_publisher *p, int slot) { return p && slot >= 0 && slot < (int)p->slot_count ? p->surfaces[slot] : NULL; }
 
 /* ---- Subscriber ---- */
 

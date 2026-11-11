@@ -37,6 +37,22 @@ int main(void) {
     siberia_subscriber_close(s);
   }
   p->ctl->slot_count = good;
+
+  // 3. SIB-37: the publisher keeps a private count; a subscriber rewriting the shared one changes nothing.
+  for (int k = 0; k < 2; k++) {
+    p->ctl->slot_count = k ? 1000 : 0;
+    CHECK(siberia_publisher_slot_count(p) == (int)good);
+    CHECK(siberia_publisher_surface(p, (int)good - 1) != NULL);
+    CHECK(siberia_publisher_surface(p, (int)good) == NULL);
+    for (int i = 0; i < 3 * (int)good; i++) {
+      siberia_frame f;
+      CHECK(siberia_publisher_begin(p, &f) == SIBERIA_OK);
+      CHECK(f.slot < good);
+      CHECK(f.surface == p->surfaces[f.slot] && f.surface != NULL);
+      CHECK(siberia_publisher_commit(p, &f) == SIBERIA_OK);
+    }
+  }
+  p->ctl->slot_count = good;
   siberia_publisher_destroy(p);
   printf(failures ? "slot_count: %d failures\n" : "slot_count: ok\n", failures);
   return failures != 0;
