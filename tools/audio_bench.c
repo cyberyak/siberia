@@ -1,5 +1,5 @@
 // Audio latency and dropout benchmark.
-//   audio-bench run  [--block n] [--readers n] [--secs n] [--clock coreaudio|timer] [--load]
+//   audio-bench run  [--block n] [--readers n] [--secs n] [--clock coreaudio|timer] [--load] [--no-rt]
 //   audio-bench matrix [--secs n] [--clock ...]   blocks 32..1024 x readers 1, 4, 8, one table
 //   audio-bench soak [--secs n]                   4 readers, block 128, CPU load alongside, default 600 s
 //
@@ -10,6 +10,10 @@
 // publisher wrote it) to the moment a reader had it, both on siberia_now_ns's clock.
 #include "siberia_audio.h"
 #include <AudioToolbox/AudioToolbox.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -33,7 +37,20 @@ static int cmp_u64(const void *a, const void *b) {
 
 // ---- reader process ----
 
+// A reader in a live set is an audio thread, so it asks for real-time scheduling, once per block.
+static int g_rt = 1;
+static void make_realtime(uint32_t frames) {
+  if (!g_rt) return;
+  mach_timebase_info_data_t tb;
+  mach_timebase_info(&tb);
+  double ns_to_abs = (double)tb.denom / tb.numer;
+  uint32_t period = (uint32_t)(frames * 1e9 / RATE * ns_to_abs);
+  thread_time_constraint_policy_data_t p = { period, period / 4, period / 2, 1 };
+  thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+}
+
 static void reader_main(const char *name, uint32_t frames, int fd) {
+  make_realtime(frames);
   siberia_audio_reader *r = NULL;
   for (int i = 0; i < 500 && siberia_audio_connect(name, &r); i++) usleep(10000);
   result res;
@@ -206,6 +223,7 @@ int main(int argc, char **argv) {
   double secs = -1;
   for (int i = 2; i < argc; i++) {
     if (!strcmp(argv[i], "--load")) load = 1;
+    else if (!strcmp(argv[i], "--no-rt")) g_rt = 0;
     else if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", argv[i]); return 1; }
     else if (!strcmp(argv[i], "--block")) block = (uint32_t)atoi(argv[++i]);
     else if (!strcmp(argv[i], "--readers")) readers = atoi(argv[++i]);
@@ -244,6 +262,6 @@ int main(int argc, char **argv) {
     }
     return bad ? 3 : 0;
   }
-  fprintf(stderr, "usage: audio-bench run|matrix|soak [--block n] [--readers n] [--secs n] [--clock coreaudio|timer] [--load]\n");
+  fprintf(stderr, "usage: audio-bench run|matrix|soak [--block n] [--readers n] [--secs n] [--clock coreaudio|timer] [--load] [--no-rt]\n");
   return 1;
 }
