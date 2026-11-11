@@ -1,12 +1,14 @@
 CC = clang
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -Iinclude
 FRAMEWORKS = -framework CoreFoundation -framework IOSurface
-all: build/libsiberia.a build/test_siberia build/test_cv build/test_deck build/test_stagelinq build/stagelinq build/bench build/pattern build/cv build/cv-osc
+all: build/libsiberia.a build/test_siberia build/test_cv build/test_audio build/test_deck build/test_stagelinq build/stagelinq build/bench build/pattern build/cv build/cv-osc
 build:
 	mkdir -p build
 build/siberia.o: src/siberia.c include/siberia.h src/internal.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 build/siberia_cv.o: src/siberia_cv.c include/siberia_cv.h include/siberia.h src/internal.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/siberia_audio.o: src/siberia_audio.c include/siberia_audio.h include/siberia.h src/internal.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 build/siberia_deck.o: src/siberia_deck.c include/siberia_deck.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -14,7 +16,7 @@ build/siberia_stagelinq.o: src/siberia_stagelinq.c include/siberia_stagelinq.h i
 	$(CC) $(CFLAGS) -c $< -o $@
 build/siberia_stagelinq_io.o: src/siberia_stagelinq_io.c include/siberia_stagelinq.h include/siberia_deck.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
-build/libsiberia.a: build/siberia.o build/siberia_cv.o build/siberia_deck.o build/siberia_stagelinq.o build/siberia_stagelinq_io.o
+build/libsiberia.a: build/siberia.o build/siberia_cv.o build/siberia_audio.o build/siberia_deck.o build/siberia_stagelinq.o build/siberia_stagelinq_io.o
 	libtool -static -o $@ $^
 build/test_siberia: test/test_siberia.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -o $@
@@ -25,6 +27,8 @@ build/test_broken: test/test_siberia.c src/siberia.c include/siberia.h | build
 	$(CC) $(CFLAGS) -DSIBERIA_TEST_YIELD -DSIBERIA_TEST_NO_RECHECK test/test_siberia.c src/siberia.c $(FRAMEWORKS) -o $@
 CV_SOURCES = test/test_cv.c src/siberia_cv.c src/siberia.c include/siberia_cv.h include/siberia.h src/internal.h
 build/test_cv: test/test_cv.c build/libsiberia.a
+	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -o $@
+build/test_audio: test/test_audio.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -o $@
 build/test_deck: test/test_deck.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -lm -o $@
@@ -41,6 +45,7 @@ test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_b
 	build/test_yield stress
 	build/test_broken expect-tears
 	build/test_cv
+	build/test_audio
 	build/test_deck
 	build/test_stagelinq
 	build/test_cv_yield stress
