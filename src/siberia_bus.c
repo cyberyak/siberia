@@ -626,7 +626,7 @@ static void handle_ack(sbus *b, peer *p, R *r, uint64_t now) {
 
 static void handle(sbus *b, const uint8_t *buf, size_t n, const struct sockaddr_in *src, int via_shm) {
   uint64_t now = sbus_now_ns();
-  if (!sbus_addr_is_lan(src->sin_addr.s_addr)) return; /* spec Security: drop non-private sources */
+  if (!via_shm && (!src || !sbus_addr_is_lan(src->sin_addr.s_addr))) return; /* spec Security: drop non-private sources; shm is same-user (0700 folder) */
   if (n < SBUS_HEADER || memcmp(buf, "SBUS", 4)) return;
   R h = {buf, n, 4, 0};
   unsigned major = r_u8(&h); r_u8(&h); unsigned type = r_u16(&h), flags = r_u16(&h), len = r_u16(&h);
