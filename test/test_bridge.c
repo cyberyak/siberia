@@ -213,6 +213,7 @@ int main(void) {
   uint64_t bridge_id = sbus_sender_id(br_bus);
   float v = -1;
   int ok = 0;
+  sbus_param_subscribe(vrs_bus, bridge_id, 30); /* what bus-monitor does */
   for (int i = 0; i < 400 && !ok; i++) { pump(10); ok = sbus_peer_param(vrs_bus, bridge_id, "osc_in", &v) == 0 && v >= 5; }
   CHECK(ok, "bridge counters not visible to other peers (osc_in=%g)", (double)v);
 
