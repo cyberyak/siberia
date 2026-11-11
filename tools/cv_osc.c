@@ -1,5 +1,5 @@
 // The OSC bridge: Siberia CVs out to OSC, and OSC in as a Siberia CV bank. Design: docs/cv.md.
-//   cv-osc [--send host:port] [--listen port] [--bank name] [--rate hz] [--only bank,bank] [--secs n]
+//   cv-osc [--send host:port] [--listen [host:]port] [--bank name] [--rate hz] [--only bank,bank] [--secs n]
 //
 // Out: every shared CV of every bank (or only those named) goes to /siberia/<bank>/<key> as one
 // float, at --rate (60 by default) and only when it changes. Relayed CVs and the bridge's own bank
@@ -7,6 +7,7 @@
 // In: each new OSC address becomes a CV in a bank named "OSC" (or --bank), from 0 to 1. Floats,
 // ints, doubles and true/false are taken; bundles are opened.
 #include "siberia_cv.h"
+#include "osc_listen.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -196,9 +197,9 @@ static void parse_packet(const char *buf, int size) {
 static void pump_in(void) {
   char buf[65536];
   for (;;) {
-    ssize_t n = recv(in_sock, buf, sizeof buf, 0);
-    if (n <= 0) return;
-    parse_packet(buf, (int)n);
+    ssize_t n = osc_recv_lan(in_sock, buf, sizeof buf);
+    if (n < 0) return;
+    if (n > 0) parse_packet(buf, (int)n);
   }
 }
 
@@ -220,39 +221,33 @@ static int open_send(const char *target) {
   return out_sock < 0 ? -1 : 0;
 }
 
-static int open_listen(int port) {
-  struct sockaddr_in a = { 0 };
-  a.sin_family = AF_INET;
-  a.sin_port = htons((uint16_t)port);
-  a.sin_addr.s_addr = htonl(INADDR_ANY);
-  in_sock = socket(AF_INET, SOCK_DGRAM, 0);
-  if (in_sock < 0 || bind(in_sock, (struct sockaddr *)&a, sizeof a)) return -1;
-  fcntl(in_sock, F_SETFL, O_NONBLOCK);
-  return 0;
+static int open_listen(const char *spec) {
+  in_sock = osc_listen_open(spec);
+  return in_sock < 0 ? -1 : 0;
 }
 
 int main(int argc, char **argv) {
   const char *send_to = NULL;
-  int listen_port = 0;
+  const char *listen_spec = NULL;
   double rate = 60, secs = 0;
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(a, "--send") && v) { send_to = v; i++; }
-    else if (!strcmp(a, "--listen") && v) { listen_port = atoi(v); i++; }
+    else if (!strcmp(a, "--listen") && v) { listen_spec = v; i++; }
     else if (!strcmp(a, "--bank") && v) { snprintf(in_name, sizeof in_name, "%s", v); i++; }
     else if (!strcmp(a, "--rate") && v) { rate = atof(v); i++; }
     else if (!strcmp(a, "--only") && v) { snprintf(only, sizeof only, "%s", v); i++; }
     else if (!strcmp(a, "--secs") && v) { secs = atof(v); i++; }
-    else { fprintf(stderr, "usage: cv-osc [--send host:port] [--listen port] [--bank name] [--rate hz] [--only bank,bank] [--secs n]\n"); return 1; }
+    else { fprintf(stderr, "usage: cv-osc [--send host:port] [--listen [host:]port] [--bank name] [--rate hz] [--only bank,bank] [--secs n]\n"); return 1; }
   }
-  if (!send_to && !listen_port) { fprintf(stderr, "cv-osc needs --send, --listen or both\n"); return 1; }
+  if (!send_to && !listen_spec) { fprintf(stderr, "cv-osc needs --send, --listen or both\n"); return 1; }
   if (rate <= 0) rate = 60;
   if (send_to && open_send(send_to)) { fprintf(stderr, "can't send to %s\n", send_to); return 2; }
-  if (listen_port) {
-    if (open_listen(listen_port)) { fprintf(stderr, "can't listen on port %d: %s\n", listen_port, strerror(errno)); return 2; }
+  if (listen_spec) {
+    if (open_listen(listen_spec)) { fprintf(stderr, "can't listen on %s: %s\n", listen_spec, strerror(errno)); return 2; }
     int r = siberia_cv_bank_create(in_name, &in_bank);
     if (r) { fprintf(stderr, "bank %s: %s\n", in_name, siberia_status_text(r)); return 2; }
-    fprintf(stderr, "listening on %d as bank %s\n", listen_port, in_name);
+    fprintf(stderr, "listening on %s as bank %s\n", listen_spec, in_name);
   }
   if (send_to) fprintf(stderr, "sending to %s at %g Hz\n", send_to, rate);
   uint64_t period = (uint64_t)(1e9 / rate), next = siberia_now_ns(), start = next, refresh = 0;

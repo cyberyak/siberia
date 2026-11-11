@@ -72,6 +72,18 @@ Sending to VRS costs real work, so copies that only publish can stop drawing the
 
 ThinFilm publishes a stream named `ThinFilm`. The rate depends on how fast it can simulate, not on Siberia: its own measurements range from 9 fps at a resolution of 3840 to 74 fps at 1600. VRS can show 60 fps while a source sends far fewer, so `pattern watch` is the way to check a stream's real rate.
 
+### Audio
+
+Latency and dropouts of the audio ring, measured with `build/audio-bench` (a publisher paced by the CoreAudio output clock, readers as separate real-time processes). The full table for block sizes 32 to 1024 with 1, 4 and 8 readers is in [`docs/audio.md`](docs/audio.md).
+
+| Check | Result |
+|---|---|
+| 128 frames (2.67 ms), 4 readers, 60 s | median 0.012 ms, worst 0.034 ms, 0 skipped, 0 late, 0 torn |
+| 10 minute soak, 4 readers, a busy loop on every core | 900 008 blocks read, 0 skipped, 0 late, 0 torn, worst 0.042 ms |
+| 32 to 1024 frames, 1 to 8 readers | median 0.011 to 0.017 ms, worst 0.031 to 0.070 ms, nothing lost |
+
+`make bench-audio` runs the table (about 4 minutes) and `make soak-audio` the soak. Neither is in `make test`.
+
 ## Build and test
 
 ```bash
@@ -98,6 +110,24 @@ build/cv pub "CV demo"
 build/cv watch "CV demo"
 ```
 
+To try audio by hand (the `audio` tool, see [`docs/audio.md`](docs/audio.md)):
+
+```bash
+build/audio pub "Tone" --tone 440
+```
+
+```bash
+build/audio watch "Tone"
+```
+
+```bash
+build/audio play "Tone"
+```
+
+```bash
+build/audio list
+```
+
 To test the Electron binding under plain Node:
 
 ```bash
@@ -109,9 +139,10 @@ make test-binding
 - [`include/siberia.h`](include/siberia.h): the public API.
 - [`src/siberia.c`](src/siberia.c): the core library.
 - [`include/siberia_cv.h`](include/siberia_cv.h), [`src/siberia_cv.c`](src/siberia_cv.c): CVs, named control values shared between apps. Design and results: [`docs/cv.md`](docs/cv.md).
+- [`include/siberia_audio.h`](include/siberia_audio.h), [`src/siberia_audio.c`](src/siberia_audio.c): audio, float32 blocks in a shared ring, read in order by another process. Design: [`docs/audio.md`](docs/audio.md). Test: [`test/test_audio.c`](test/test_audio.c).
 - [`bindings/electron/`](bindings/electron/README.md): the Electron binding.
 - [`test/`](test/): the multi-process tests.
-- [`tools/`](tools/): the Metal benchmark, a pattern tool that checks streams from outside, the `cv` tool for CV banks, and `cv-osc`, the OSC bridge.
+- [`tools/`](tools/): the Metal benchmark, a pattern tool that checks streams from outside, the `cv` tool for CV banks, the `audio` tool (list, pub, watch, play), and `cv-osc`, the OSC bridge.
 - [`docs/protocol.md`](docs/protocol.md): the draft protocol.
 - [`experiments/electron-test/`](experiments/electron-test/): the Electron test. It needs its own Node in `.tools` and is set up by hand.
 
