@@ -45,7 +45,7 @@ build/test_cv_yield: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
 build/test_cv_broken: $(CV_SOURCES) | build
 	$(CC) $(CFLAGS) -DSIBERIA_CV_TEST_YIELD -DSIBERIA_CV_TEST_NO_RECHECK test/test_cv.c src/siberia_cv.c src/siberia.c $(FRAMEWORKS) -o $@
-test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
+test: all build/test_bridge build/test_osc_listen build/test_yield build/test_broken build/test_cv_yield build/test_cv_broken build/test_audio_yield build/test_audio_broken
 	build/test_siberia
 	build/test_yield stress
 	build/test_broken expect-tears
@@ -59,6 +59,8 @@ test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_b
 	build/test_cv_yield stress
 	build/test_cv_broken expect-tears
 	test/test_cv_osc.sh
+	build/test_bridge
+	build/test_osc_listen
 # Just the audio tests, with the yield and broken builds.
 test-audio: build/test_audio build/test_audio_yield build/test_audio_broken
 	build/test_audio
@@ -74,11 +76,63 @@ build/cv: tools/cv.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/cv.c build/libsiberia.a $(FRAMEWORKS) -o $@
 build/audio: tools/audio.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/audio.c build/libsiberia.a $(FRAMEWORKS) -framework AudioToolbox -framework CoreAudio -lm -o $@
-build/cv-osc: tools/cv_osc.c build/libsiberia.a
-	$(CC) $(CFLAGS) tools/cv_osc.c build/libsiberia.a $(FRAMEWORKS) -o $@
+build/audio-bench: tools/audio_bench.c build/libsiberia.a
+	$(CC) $(CFLAGS) tools/audio_bench.c build/libsiberia.a $(FRAMEWORKS) -framework AudioToolbox -framework CoreAudio -o $@
+# The audio latency table (about 3 minutes) and, separately, the 10 minute soak. Neither is in make test.
+bench-audio: build/audio-bench
+	build/audio-bench run --secs 60
+	build/audio-bench matrix --secs 10
+soak-audio: build/audio-bench
+	build/audio-bench soak
+.PHONY: bench-audio soak-audio
+build/cv-osc: tools/cv_osc.c tools/osc_listen.h build/libsiberia.a build/libsiberia_bus.a
+	$(CC) $(CFLAGS) tools/cv_osc.c build/libsiberia.a build/libsiberia_bus.a $(FRAMEWORKS) -o $@
 # The binding, under plain Node. It uses the Electron test's Node and build.
 NODE = experiments/electron-test/.tools/node-v26.13.0-darwin-arm64/bin/node
 test-binding:
 	experiments/electron-test/build.sh
 	$(NODE) bindings/electron/test.js experiments/electron-test/build/addon.node
 .PHONY: test-binding
+# Siberia Bus (docs/bus-spec.md): library, monitor, shared lib for the bindings, tests.
+build/siberia_bus.o: src/siberia_bus.c src/siberia_bus_shm.h include/siberia_bus.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/libsiberia_bus.a: build/siberia_bus.o
+	libtool -static -o $@ $^
+build/libsiberia_bus.dylib: src/siberia_bus.c src/siberia_bus_shm.h include/siberia_bus.h | build
+	$(CC) $(CFLAGS) -dynamiclib -fPIC src/siberia_bus.c -o $@
+build/bus-monitor: tools/bus_monitor.c build/libsiberia_bus.a
+	$(CC) $(CFLAGS) tools/bus_monitor.c build/libsiberia_bus.a -o $@
+build/test_bus: test/test_bus.c build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_bus.c build/libsiberia_bus.a -o $@
+# Loopback multicast; BUS_CLOCK_SECONDS=600 runs the full 10 minute clock check.
+BUS_CLOCK_SECONDS ?= 20
+build/test_bus_shm: test/test_bus_shm.c build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_bus_shm.c build/libsiberia_bus.a -o $@
+# Shared-memory transport (SIB-29): shm, then the two UDP fallbacks.
+test-bus-shm: build/test_bus_shm
+	build/test_bus_shm shm
+	build/test_bus_shm udp
+	build/test_bus_shm nodir
+test-bus: build/test_bus build/bus-monitor build/libsiberia_bus.dylib
+	build/test_bus $(BUS_CLOCK_SECONDS)
+	python3 bindings/python/test_bus.py
+test-bus-node: build/libsiberia_bus.a
+	$(MAKE) -s build/siberia_bus_node.node
+	node bindings/node/test.js build/siberia_bus_node.node
+NODE_INCLUDE ?= $(shell dirname $$(dirname $$(command -v node)))/include/node
+build/siberia_bus_node.node: bindings/node/siberia_bus_node.c build/libsiberia_bus.a
+	$(CC) -std=c11 -O2 -Wall -Wextra -Iinclude -I$(NODE_INCLUDE) -DNODE_GYP_MODULE_NAME=siberia_bus_node -bundle -undefined dynamic_lookup bindings/node/siberia_bus_node.c build/libsiberia_bus.a -o $@
+.PHONY: test-bus test-bus-node test-bus-shm
+# OSC and MIDI bridges (docs/bridge.md): logic library, test, tool.
+build/siberia_bridge.o: src/siberia_bridge.c include/siberia_bridge.h include/siberia_bus.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/test_bridge: test/test_bridge.c build/siberia_bridge.o build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_bridge.c build/siberia_bridge.o build/libsiberia_bus.a -o $@
+build/bus-bridge: tools/bus_bridge.c tools/osc_listen.h build/siberia_bridge.o build/libsiberia_bus.a
+	$(CC) $(CFLAGS) -Wno-deprecated-declarations tools/bus_bridge.c build/siberia_bridge.o build/libsiberia_bus.a -framework CoreMIDI -framework CoreFoundation -o $@
+build/test_osc_listen: test/test_osc_listen.c tools/osc_listen.h build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_osc_listen.c build/libsiberia_bus.a -o $@
+test-bridge: build/test_bridge build/bus-bridge build/test_osc_listen
+	build/test_bridge
+	build/test_osc_listen
+.PHONY: test-bridge
