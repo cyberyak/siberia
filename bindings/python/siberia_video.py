@@ -93,8 +93,8 @@ class Frame:
         s = self._raw.surface
         _io.IOSurfaceLock(s, 0, None)
         size = _io.IOSurfaceGetBytesPerRow(s) * _io.IOSurfaceGetHeight(s)
-        buf = (ctypes.c_ubyte * size).from_address(_io.IOSurfaceGetBaseAddress(s))
-        return memoryview(buf)
+        buf = (ctypes.c_char * size).from_address(_io.IOSurfaceGetBaseAddress(s))
+        return memoryview(buf).cast("B")
 
     def unlock(self):
         _io.IOSurfaceUnlock(self._raw.surface, 0, None)
