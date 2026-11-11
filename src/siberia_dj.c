@@ -248,6 +248,7 @@ int sbj_os2l_in(sbj *j, const char *json, size_t n, uint64_t now_ns) {
     jnum(s, "id", &id);
     jnum(s, "param", &param);
     j->st.commands++;
+    if (!isfinite(id) || id < -1e9 || id > 1e9 || !isfinite(param)) { pthread_mutex_unlock(&j->mu); return 0; }
     for (int i = 0; i < j->nrules; i++)
       if (j->rules[i].kind == R_CMD && j->rules[i].id == (int)id) os2l_action(j, &j->rules[i], (float)(param / 100.0));
   } else {

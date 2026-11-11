@@ -9,7 +9,7 @@ build/bus-dj --os2l 9995 --midi-in --midi-out --map dj.map --latency-in-ms 20
 
 | Option | |
 |---|---|
-| `--os2l port` | OS2L TCP server, announced on Bonjour as `_os2l._tcp` so VirtualDJ finds it |
+| `--os2l [host:]port` | OS2L TCP server, announced on Bonjour as `_os2l._tcp` so VirtualDJ finds it. LAN only (loopback, private ranges): connections from other sources are closed, like the OSC listeners in bridge.md. Give `host` (e.g. the `--iface` address) to bind one address instead of all |
 | `--midi-in` | CoreMIDI destination "Siberia DJ Clock In": point any app or controller that sends MIDI clock at it |
 | `--midi-out` | CoreMIDI source "Siberia DJ Clock Out": the bus clock as MIDI clock |
 | `--map file` | Button and command rules (below) |

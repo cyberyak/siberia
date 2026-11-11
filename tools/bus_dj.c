@@ -74,12 +74,17 @@ static void split(conn *c) {
 
 int main(int argc, char **argv) {
   int os2l_port = 0, midi_in = 0, midi_out = 0;
+  char os2l_host[64] = "";
   const char *map = NULL, *name = "DJ", *iface = NULL;
   double in_ms = 0, out_ms = 0;
   uint16_t bus_port = 0;
   double secs = 0;
   for (int i = 1; i < argc; i++) {
-    if (!strcmp(argv[i], "--os2l") && i + 1 < argc) os2l_port = atoi(argv[++i]);
+    if (!strcmp(argv[i], "--os2l") && i + 1 < argc) {
+      const char *v = argv[++i], *colon = strrchr(v, ':');
+      if (colon) { snprintf(os2l_host, sizeof os2l_host, "%.*s", (int)(colon - v), v); v = colon + 1; }
+      os2l_port = atoi(v);
+    }
     else if (!strcmp(argv[i], "--midi-in")) midi_in = 1;
     else if (!strcmp(argv[i], "--midi-out")) midi_out = 1;
     else if (!strcmp(argv[i], "--map") && i + 1 < argc) map = argv[++i];
@@ -89,7 +94,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--iface") && i + 1 < argc) iface = argv[++i];
     else if (!strcmp(argv[i], "--bus-port") && i + 1 < argc) bus_port = (uint16_t)atoi(argv[++i]);
     else if (!strcmp(argv[i], "--secs") && i + 1 < argc) secs = atof(argv[++i]);
-    else { fprintf(stderr, "usage: bus-dj [--os2l port] [--midi-in] [--midi-out] [--map file] [--latency-in-ms n] [--latency-out-ms n] [--name n] [--iface a] [--bus-port p] [--secs s]\n"); return 2; }
+    else { fprintf(stderr, "usage: bus-dj [--os2l [host:]port] [--midi-in] [--midi-out] [--map file] [--latency-in-ms n] [--latency-out-ms n] [--name n] [--iface a] [--bus-port p] [--secs s]\n"); return 2; }
   }
   sbus_config cfg = {.app = "bridge.dj", .project = "default", .tag = "", .port = bus_port, .clock_rank = 3,
                      .roles = SBUS_ROLE_CLOCK_SOURCE | SBUS_ROLE_CUE_SENDER | SBUS_ROLE_PARAM_CONTROLLER | SBUS_ROLE_PARAM_PUBLISHER};
@@ -120,6 +125,7 @@ int main(int argc, char **argv) {
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)os2l_port), .sin_addr.s_addr = htonl(INADDR_ANY)};
+    if (os2l_host[0] && inet_pton(AF_INET, os2l_host, &a.sin_addr) != 1) { fprintf(stderr, "bad --os2l address %s\n", os2l_host); return 2; }
     if (bind(lfd, (struct sockaddr *)&a, sizeof a) < 0 || listen(lfd, 4) < 0) { perror("os2l listen"); return 1; }
     if (DNSServiceRegister(&bonjour, 0, 0, "Siberia", "_os2l._tcp", NULL, NULL, htons((uint16_t)os2l_port), 0, NULL, NULL, NULL) != kDNSServiceErr_NoError) {
       fprintf(stderr, "Bonjour registration failed: point the DJ software at port %d by hand\n", os2l_port);
@@ -138,8 +144,13 @@ int main(int argc, char **argv) {
     int k = 0;
     if (lfd >= 0) {
       if (p[k++].revents & POLLIN) {
-        int fd = accept(lfd, NULL, NULL);
-        if (fd >= 0 && nconn < 8) { conns[nconn].fd = fd; conns[nconn++].have = 0; fprintf(stderr, "OS2L client connected\n"); }
+        struct sockaddr_in from;
+        socklen_t flen = sizeof from;
+        int fd = accept(lfd, (struct sockaddr *)&from, &flen);
+        if (fd >= 0 && !(from.sin_family == AF_INET && sbus_addr_is_lan(from.sin_addr.s_addr))) {
+          fprintf(stderr, "OS2L: dropped a connection from outside the LAN\n");  // spec Security: LAN sources only
+          close(fd);
+        } else if (fd >= 0 && nconn < 8) { conns[nconn].fd = fd; conns[nconn++].have = 0; fprintf(stderr, "OS2L client connected\n"); }
         else if (fd >= 0) close(fd);
       }
     }
