@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
   int want_shm = !strcmp(mode, "shm");
   if (!strcmp(mode, "udp")) setenv("SBUS_NO_SHM", "1", 1);
   if (!strcmp(mode, "nodir")) setenv("SBUS_SHM_DIR", "/nonexistent/sbus-test", 1);
-  char dir[128]; snprintf(dir, sizeof dir, "%s/sbus-shm-test-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+  char dir[128]; snprintf(dir, sizeof dir, "/tmp/sbt%d", (int)getpid());
   if (want_shm) { mkdir(dir, 0700); setenv("SBUS_SHM_DIR", dir, 1); }
   uint16_t port = (uint16_t)(48000 + getpid() % 900);
   int sn = sniffer(port), p[2]; if (pipe(p)) return 2;

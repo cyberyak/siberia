@@ -33,7 +33,9 @@ typedef struct { shm_regent ent[SHM_REG]; } shm_reg;
 static int shm_pid_alive(uint32_t pid) { return pid && (kill((pid_t)pid, 0) == 0 || errno == EPERM); }
 
 static void shm_path(char *out, size_t n, const char *dir, uint64_t id, const char *ext) {
-  snprintf(out, n, "%s/%016llx.%s", dir, (unsigned long long)id, ext);
+  /* The wake-up socket path must fit sockaddr_un (104 bytes), so it uses the low 32 bits of the id; a clash only disables shm for that peer. */
+  if (ext[0] == 'k') snprintf(out, n, "%s/%08x.k", dir, (unsigned)id);
+  else snprintf(out, n, "%s/%016llx.%s", dir, (unsigned long long)id, ext);
 }
 
 /* Directory for this port: SBUS_SHM_DIR, else the user's temp dir, else /tmp. 0 when it cannot be made. */
