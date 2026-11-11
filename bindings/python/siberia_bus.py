@@ -31,6 +31,7 @@ class _Beat(C.Structure):
 
 # sbus_event is large and only read through sbus_event_json; oversize buffer is safe.
 _EV_SIZE = 4096
+_STATE_MAX = 65536  # SBUS_STATE_MAX_JSON
 
 
 def _lib():
@@ -43,6 +44,10 @@ def _lib():
     lib.sbus_sender_id.argtypes = [C.c_void_p]
     lib.sbus_poll.argtypes = [C.c_void_p, C.c_void_p, C.c_int]
     lib.sbus_event_json.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t]
+    lib.sbus_event_free.argtypes = [C.c_void_p]
+    lib.sbus_state_publish.argtypes = [C.c_void_p, C.c_char_p, C.c_char_p, C.c_size_t]
+    lib.sbus_state_subscribe.argtypes = [C.c_void_p, C.c_char_p]
+    lib.sbus_state_get.argtypes = [C.c_void_p, C.c_uint64, C.c_char_p, C.c_char_p, C.c_size_t, C.c_void_p]
     lib.sbus_peers_json.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t]
     lib.sbus_beat_at.argtypes = [C.c_void_p, C.c_uint64, C.POINTER(_Beat)]
     lib.sbus_clock_set.argtypes = [C.c_void_p, C.c_double, C.c_double, C.c_int, C.c_int, C.c_int, C.c_char_p]
@@ -66,6 +71,7 @@ class Bus:
         if not self._b:
             raise OSError("cannot open the Siberia Bus")
         self._ev = C.create_string_buffer(_EV_SIZE)
+        self._out = C.create_string_buffer(6 * _STATE_MAX + 4096)  # a STATE payload can be escaped up to 6x
 
     @property
     def sender_id(self):
@@ -78,9 +84,28 @@ class Bus:
         """Next event as a dict (spec JSON form) or None."""
         if not self._l.sbus_poll(self._b, self._ev, timeout_ms):
             return None
-        out = C.create_string_buffer(4096)
-        self._l.sbus_event_json(self._ev, out, len(out))
-        return json.loads(out.value.decode())
+        try:
+            self._l.sbus_event_json(self._ev, self._out, len(self._out))
+            return json.loads(self._out.value.decode())
+        finally:
+            self._l.sbus_event_free(self._ev)  # a STATE event owns its payload
+
+    def state_publish(self, topic, payload):
+        """Publish named JSON state (retained, re-sent to peers that join). payload: str, bytes or a JSON-able object.
+        Returns the revision, or -1 when refused (bad topic, not UTF-8, empty, over 64 KB)."""
+        if not isinstance(payload, (str, bytes)):
+            payload = json.dumps(payload)
+        data = payload.encode() if isinstance(payload, str) else payload
+        return self._l.sbus_state_publish(self._b, topic.encode(), data, len(data))
+
+    def state_subscribe(self, prefix=""):
+        return self._l.sbus_state_subscribe(self._b, prefix.encode())
+
+    def state_get(self, sender, topic):
+        """Latest cached JSON text of (sender, topic), or None."""
+        buf = C.create_string_buffer(_STATE_MAX + 1)
+        n = self._l.sbus_state_get(self._b, sender, topic.encode(), buf, len(buf), None)
+        return buf.raw[:n].decode() if n >= 0 else None
 
     def events(self, timeout_ms=0):
         while True:

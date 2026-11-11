@@ -24,6 +24,9 @@ extern "C" {
 #define SBUS_GROUP "239.255.83.66"
 #define SBUS_NAME_MAX 63
 #define SBUS_KEY_MAX 47
+#define SBUS_STATE_TOPIC_MAX 63    /* STATE topic, dot-separated */
+#define SBUS_STATE_CHUNK 1000      /* STATE bytes per page; fixed, so a page count can be checked */
+#define SBUS_STATE_MAX_JSON 65536  /* STATE payload over all pages */
 
 enum {
   SBUS_HELLO = 0x0101, SBUS_BYE = 0x0102, SBUS_PRESENCE = 0x0103, SBUS_CAPABILITIES = 0x0104,
@@ -32,6 +35,7 @@ enum {
   SBUS_PARAM_DESCRIBE = 0x0301, SBUS_PARAM_VALUES = 0x0302, SBUS_PARAM_SET = 0x0303, SBUS_PARAM_SUBSCRIBE = 0x0304,
   SBUS_CUE_GO = 0x0401, SBUS_SCENE_GO = 0x0402,
   SBUS_COLOURS = 0x0501, SBUS_LEVELS = 0x0502, SBUS_ONSET = 0x0503, SBUS_DECK = 0x0504,
+  SBUS_STATE = 0x0601,
   /* Pseudo types delivered only as events, never on the wire. */
   SBUS_EV_PEER_UP = 0x7001, SBUS_EV_PEER_DOWN = 0x7002, SBUS_EV_MASTER = 0x7003
 };
@@ -102,8 +106,12 @@ typedef struct {
     struct { uint64_t onset_ns, onset_local_ns; double beat; float strength; uint8_t kind; char feed[64]; } onset;
     struct { uint64_t frame_ns, frame_local_ns; uint8_t layout, w, h, format; char feed[64]; uint16_t nbytes; uint8_t data[1100]; } colours;
     struct { uint64_t block_ns; uint8_t count, flags; float rms, peak, bands[32]; char feed[64]; } levels;
+    /* json is malloc'd, NUL-terminated, owned by whoever polled it: call sbus_event_free() */
+    struct { char topic[64]; uint32_t rev, json_len; char *json; uint64_t ts_local_ns; } state;
   } u;
 } sbus_event;
+/* Releases what an event owns (the STATE payload). Safe on any event, and to call twice. */
+void sbus_event_free(sbus_event *ev);
 
 uint64_t sbus_now_ns(void);
 int sbus_addr_is_lan(uint32_t addr_net_order); /* 1 for loopback, 10/8, 172.16/12, 192.168/16, 169.254/16 */
@@ -154,6 +162,16 @@ int sbus_ack(sbus *b, const sbus_event *ev, int status, const char *detail);
 int sbus_send_colours(sbus *b, const char *feed, int layout, int w, int h, int format, uint64_t frame_ns, const uint8_t *entries, size_t nbytes);
 int sbus_send_levels(sbus *b, const char *feed, uint64_t block_ns, int count, const float *bands, float rms, float peak, int flags);
 int sbus_send_onset(sbus *b, const char *feed, uint64_t onset_ns, float strength, int kind);
+
+/* STATE (docs/bus-spec.md): named JSON, retained per sender and topic, re-sent to peers that join.
+ * publish: topic 1-63 chars of [A-Za-z0-9._-] (dot-separated), json valid UTF-8 of 1..SBUS_STATE_MAX_JSON bytes
+ * (larger than one packet is paged by the library). Returns the revision (>0) or -1.
+ * subscribe: events (type SBUS_STATE) for topics starting with prefix ("" = all); cached values are delivered at once.
+ * get: copies the latest cached value of (sender, topic) (own id included) into out (NUL-terminated); returns its length,
+ *      -1 when unknown, -2 when out is too small. ts_ns (optional) gets the sender's publish time on its clock. */
+int sbus_state_publish(sbus *b, const char *topic, const char *json, size_t len);
+int sbus_state_subscribe(sbus *b, const char *prefix);
+int sbus_state_get(sbus *b, uint64_t sender, const char *topic, char *out, size_t size, uint64_t *ts_ns);
 
 /* Test hook: drop the next n messages of this type on send (simulated loss). */
 void sbus_test_drop(sbus *b, int type, int n);

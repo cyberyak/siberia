@@ -37,9 +37,30 @@ static napi_value SenderId(napi_env env, napi_callback_info info) {
   ARGS(1); char s[24]; snprintf(s, sizeof s, "%016llx", (unsigned long long)sbus_sender_id(handle(env, a[0]))); return jstr(env, s);
 }
 static napi_value Poll(napi_env env, napi_callback_info info) { /* (bus, timeoutMs) -> JSON string or null */
-  ARGS(2); sbus_event ev; char js[4096];
+  ARGS(2); sbus_event ev; static char js[6 * SBUS_STATE_MAX_JSON + 4096]; /* a STATE payload can be escaped up to 6x */
   if (!sbus_poll(handle(env, a[0]), &ev, i32(env, a[1]))) return NULL;
-  sbus_event_json(&ev, js, sizeof js); return jstr(env, js);
+  sbus_event_json(&ev, js, sizeof js); sbus_event_free(&ev); return jstr(env, js);
+}
+/* (bus, topic, json) -> revision or -1 (bad topic, not UTF-8, empty or over 64 KB) */
+static napi_value StatePublish(napi_env env, napi_callback_info info) {
+  ARGS(3); char topic[SBUS_STATE_TOPIC_MAX + 2] = ""; size_t tl = 0;
+  napi_get_value_string_utf8(env, a[1], topic, sizeof topic, &tl);
+  if (tl > SBUS_STATE_TOPIC_MAX) return dbl(env, -1);
+  size_t jl = 0; if (napi_get_value_string_utf8(env, a[2], NULL, 0, &jl) != napi_ok || jl < 1 || jl > SBUS_STATE_MAX_JSON) return dbl(env, -1);
+  char *json = malloc(jl + 1); if (!json) return dbl(env, -1);
+  napi_get_value_string_utf8(env, a[2], json, jl + 1, &jl);
+  int r = sbus_state_publish(handle(env, a[0]), topic, json, jl); free(json); return dbl(env, r);
+}
+static napi_value StateSubscribe(napi_env env, napi_callback_info info) { /* (bus, prefix) -> 0 or -1 */
+  ARGS(2); char prefix[SBUS_STATE_TOPIC_MAX + 2] = ""; size_t l = 0;
+  napi_get_value_string_utf8(env, a[1], prefix, sizeof prefix, &l);
+  return dbl(env, l > SBUS_STATE_TOPIC_MAX ? -1 : sbus_state_subscribe(handle(env, a[0]), prefix));
+}
+static napi_value StateGet(napi_env env, napi_callback_info info) { /* (bus, senderHex, topic) -> json string or null */
+  ARGS(3); char topic[SBUS_STATE_TOPIC_MAX + 2] = ""; size_t l = 0; static char js[SBUS_STATE_MAX_JSON + 1];
+  napi_get_value_string_utf8(env, a[2], topic, sizeof topic, &l);
+  if (l > SBUS_STATE_TOPIC_MAX || sbus_state_get(handle(env, a[0]), id64(env, a[1]), topic, js, sizeof js, NULL) < 0) return NULL;
+  return jstr(env, js);
 }
 static napi_value Peers(napi_env env, napi_callback_info info) {
   ARGS(1); static char js[16384]; sbus_peers_json(handle(env, a[0]), js, sizeof js); return jstr(env, js);
@@ -96,6 +117,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("beat", Beat),
     FN("clockSet", ClockSet), FN("paramAdd", ParamAdd), FN("paramPublish", ParamPublish), FN("paramSet", ParamSet),
     FN("paramSubscribe", ParamSubscribe), FN("peerParam", PeerParam), FN("cueGo", CueGo), FN("nowNs", Now), FN("sendColours", SendColours),
+    FN("statePublish", StatePublish), FN("stateSubscribe", StateSubscribe), FN("stateGet", StateGet),
   };
   napi_define_properties(env, exports, sizeof d / sizeof d[0], d);
   return exports;
