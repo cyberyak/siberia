@@ -91,6 +91,12 @@ test-binding:
 	experiments/electron-test/build.sh
 	$(NODE) bindings/electron/test.js experiments/electron-test/build/addon.node
 .PHONY: test-binding
+# Siberia Video shared library for the Python binding (SIB-19).
+build/libsiberia.dylib: src/siberia.c include/siberia.h | build
+	$(CC) $(CFLAGS) -dynamiclib -fPIC src/siberia.c -framework CoreFoundation -framework IOSurface -o $@
+test-python-video: build/libsiberia.dylib
+	python3 bindings/python/test_video.py
+.PHONY: test-python-video
 # Siberia Bus (docs/bus-spec.md): library, monitor, shared lib for the bindings, tests.
 build/siberia_bus.o: src/siberia_bus.c src/siberia_bus_shm.h include/siberia_bus.h | build
 	$(CC) $(CFLAGS) -c $< -o $@

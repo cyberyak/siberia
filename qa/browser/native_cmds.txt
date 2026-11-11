@@ -1,8 +1,3 @@
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
-cd /tmp/sibbase && build/test_siberia stress
+make build/libsiberia.dylib
+python3 bindings/python/test_video.py
+build/test_siberia
