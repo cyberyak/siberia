@@ -387,6 +387,7 @@ void siberia_cv_bank_ready(siberia_cv_bank *k) {
 
 static int find_key(const block *b, const char *key) {
   uint32_t n = atomic_load(&b->h.count);
+  if (n > SIBERIA_CV_MAX) n = SIBERIA_CV_MAX; /* a reader must not trust the shared counter */
   for (uint32_t i = 0; i < n; i++) if ((atomic_load(&b->entries[i].flags) & USED) && !strncmp(b->entries[i].key, key, SIBERIA_CV_KEY_MAX + 1)) return (int)i;
   return SIBERIA_ERR_NOT_FOUND;
 }
@@ -702,6 +703,7 @@ int siberia_cv_read_all(siberia_cv_reader *r, siberia_cv_sample *out, int max) {
   if (!r || (!out && max > 0)) return SIBERIA_ERR_ARGUMENT;
   if (gone(r)) return SIBERIA_CLOSED;
   int n = (int)atomic_load_explicit(&r->b->h.count, memory_order_relaxed);
+  if (n < 0 || n > SIBERIA_CV_MAX) n = SIBERIA_CV_MAX; /* the shared counter is untrusted */
   if (n > max) n = max;
   for (int i = 0; i < n; i++) {
     uint32_t flags = atomic_load_explicit(&r->b->entries[i].flags, memory_order_acquire);
