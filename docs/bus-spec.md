@@ -76,8 +76,11 @@ Every "fits in one message" count in this spec gives both figures. A sender alwa
 | `0x0502` | `LEVELS` | State | Per audio block or frame |
 | `0x0503` | `ONSET` | Event | Sent twice, unacked |
 | `0x0504` | `DECK` | State | On change and 4 Hz |
+| `0x0601` | `MAP_DESCRIBE` | State | On change, on `QUERY`, 1 Hz while the owner runs |
+| `0x0602` | `MAP_SET` | Event | Always `ACK_REQ` |
+| `0x0603` | `STATE` | State | On change, to a peer that joins, every 3 s, on `QUERY` |
 
-The high byte is the family: `01` session, `02` clock, `03` parameters, `04` cues, `05` feeds. `0xF000` and above are for experiments and are never sent by released builds.
+The high byte is the family: `01` session, `02` clock, `03` parameters, `04` cues, `05` feeds, `06` mappings and named state. `0xF000` and above are for experiments and are never sent by released builds.
 
 ## JSON debug form
 
@@ -118,7 +121,7 @@ All three share one payload, so any of them is enough to learn a peer.
 
 | Offset | Size | Field | Notes |
 |---|---|---|---|
-| 0 | 4 | `roles` | Bits: 0 clock source, 1 clock follower, 2 cue sender, 3 cue receiver, 4 parameter publisher, 5 parameter controller, 6 feed publisher, 7 feed subscriber |
+| 0 | 4 | `roles` | Bits: 0 clock source, 1 clock follower, 2 cue sender, 3 cue receiver, 4 parameter publisher, 5 parameter controller, 6 feed publisher, 7 feed subscriber, 8 mapping owner, 9 mapping viewer |
 | 4 | 4 | `output_latency_us` | Time from "render now" to light leaving the output: display pipeline, DMX frame, fixture. Measured or user-set |
 | 8 | 4 | `input_latency_us` | For sources: time from the event (a CDJ beat, an audio onset) to the message being sent. Already compensated by the sender; for display only |
 | 12 | 1 | `clock_rank` | See Clock model; 0 never master |
@@ -154,7 +157,7 @@ An `ACK` is sent unicast to the sender's `unicast_port`, or into its ring on sha
 | Offset | Size | Field | Notes |
 |---|---|---|---|
 | 0 | 8 | `target` | Who should answer; 0 everyone |
-| 8 | 2 | `type` | `CAPABILITIES`, `PORTS`, `PARAM_DESCRIBE`, `CLOCK` or `DECK` |
+| 8 | 2 | `type` | `CAPABILITIES`, `PORTS`, `PARAM_DESCRIBE`, `CLOCK`, `DECK` or `MAP_DESCRIBE` |
 
 The answer is the normal state message, sent the usual way. Answers to the same query within 100 ms are merged into one.
 
@@ -465,6 +468,31 @@ One record per player, sent by a DJ bridge.
 
 The tempo master's deck is also what the bridge publishes as `CLOCK`; `DECK` adds the per-player detail for apps that show it or follow a deck that isn't master.
 
+## Named state
+
+### STATE `0x0601`
+
+A small JSON document under a topic, for what is not a float, a cue or a colour: health reports, night logs, port maps. Each sender **retains** the latest value of each of its topics (up to 32) and receivers keep the latest value per `(sender, topic)`. A new `rev` replaces the old value.
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | str | `topic` | 1–63 chars of `A–Z a–z 0–9 . _ -`, dot-separated (`studio.health`), no empty segment |
+| … | 4 | `rev` | `u32`, rises with every publish by this sender; wrap-aware compare |
+| … | 8 | `pub_ns` | `u64`, publish time on the sender's clock |
+| … | 4 | `total` | `u32`, JSON length in bytes over all pages, 1–65536 |
+| … | 1 | `page` | 0-based |
+| … | 1 | `pages` | |
+| … | 2 | `chunk_len` | |
+| … | n | `chunk` | |
+
+**Paging.** The payload is cut into pages of exactly 1000 bytes (the last one is the rest), so a message is always under the 1200-byte limit. Anything over 1000 bytes is paged; 8 KB is 9 pages, the cap is 64 KB (66 pages). A receiver never trusts the page count: `pages` must equal `ceil(total / 1000)`, `page < pages`, `chunk_len` must equal the size that page must have and be what is left of the message, and all pages of one `rev` must repeat the same `total` and `pages`. Anything else is dropped whole. A new `rev` discards a half-built older one; a `rev` that is not newer than the stored value is ignored (duplicate or late). This paging (`rev`, `total`, `page`, `pages`, fixed chunk) is the one `PORTS` and `MAP` should reuse.
+
+**Validation.** The assembled payload must be strict UTF-8 (no overlong forms, no surrogates, nothing above U+10FFFF) and contain no NUL byte, else it is dropped. It is not parsed as JSON by the library; the application does that and treats a parse error as no value. A receiver keeps at most 16 topics per sender and 128 in all (the least recently updated goes first), and forgets a sender's values when it leaves.
+
+**Retain and re-send.** A sender sends all pages when it publishes. It sends every retained topic, unicast, 250 ms after it first hears a peer (so a peer that joins, or comes back after being dropped, has everything well inside 1 s), to anyone who sends `QUERY` for `STATE`, and to everyone every 3 s, which also repairs a lost page. Receivers deduplicate by `rev`.
+
+**Delivery in the reference library.** `sbus_state_subscribe(prefix)` selects topics by prefix (`""` is all); matching values already cached are delivered at once. `sbus_poll` then returns an event with the sender, topic, JSON, revision and publish time; `sbus_state_get` reads the cached latest value without subscribing. In JSON debug form the event is `{"type":"state","sender":"…","topic":"…","json":"…","ts":…,"rev":…}`, where `json` is the payload as a string.
+
 ### Deck model and suite clock
 
 Every DJ bridge (Pro DJ Link, StageLinQ, OS2L, MIDI clock, Link, audio detection) publishes the same `DECK` record, so apps never care which brand a deck is. `include/siberia_deck.h` (`src/siberia_deck.c`) is the reference logic; a bridge feeds it decks and clock sources with timestamps from one monotonic clock and publishes what `sbd_tick` returns as `CLOCK`. A deck's beat at time `t` is `beat + (t - anchor_ns) × track_bpm × pitch / 60`. Cue (`cue_ms`) and phrase (`phrase_beats` left) are optional, 0 when unknown.
@@ -486,6 +514,62 @@ With nothing usable the clock free-runs at its last tempo. The current choice is
 - While converging, the output reports `handing_over`; the first source ever heard is adopted outright with a `timeline` raise.
 
 Because every tick re-anchors from the previous output, the beat is continuous by construction and the tempo change per tick is bounded; switching the master mid-song costs a short, bounded slew, never a step. `test/test_deck.c` checks this with simulated sources (deck to Link on drop-out, pinned deck 1 to deck 2 with different tempo, pitch and phase).
+
+## Mappings
+
+A mapping connects a source (a parameter, CV, feed or cue of one app) to a destination (a parameter or CV of another) with a gain, a centre and a range. Mappings live in the mixing console (Studio); every other app only displays them, and asks the console to change them. Both ends are named by identity (kind, project, tag, key), never by sender id, so a mapping survives restarts of either end.
+
+**One owner.** Exactly one peer on a bus has role bit 8 (mapping owner) in `CAPABILITIES`; viewers set bit 9. A peer that wants to own mappings and hears another owner's `CAPABILITIES` stays a viewer and shows "mapping owned by <name>". Two owners that start together settle it by the lower sender id keeping the role.
+
+### MAP_DESCRIBE `0x0601`
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | `generation` | Increases on every change to the table (wrapping compare) |
+| 4 | 1 | `page` | 0-based |
+| 5 | 1 | `pages` | Total pages for this generation; an empty table is one page with `count` 0 |
+| 6 | 2 | `count` | Entries on this page |
+| 8 | ... | entries | `count` entries, below, in ascending `id` |
+
+Entry:
+
+| Size | Field | Notes |
+|---|---|---|
+| 4 | `id` | Stable while the owner runs |
+| 1 | `state` | 0 live, 1 away (an end is not on the bus), 2 hidden (owner's choice), 3 removed (shown until the next compaction) |
+| 1 | `enabled` | Bit 0 |
+| 1 | `when_lost` | 0 hold, 1 centre, 2 zero |
+| 1 | reserved | |
+| 4 | `gain` | `f32` |
+| 4 | `centre` | `f32` |
+| 4 | `range` | `f32` |
+| 4 | `smooth_ms` | `u32` |
+| ... | `src`, `dst` | Identities, below |
+
+Identity: `kind` `u8` (0 parameter, 1 CV, 2 feed or stream, 3 cue), then strings `project` (at most 63), `tag` (at most 63) and `key` (stream name for feeds, at most 47).
+
+An entry is at most 378 bytes (24 + 2 x (1 + 64 + 64 + 48)), so every entry fits a page. Pages are filled greedily up to the payload limit (1168 bytes, or 1152 with a bus key). A viewer keeps a generation only once it has every page; a page from a newer generation discards a half-collected one, and a page from an older one is ignored. The owner sends all pages when the table changes, on `QUERY`, and once a second while it runs (a page a second is enough to repair loss), spaced so they do not burst. At most 255 pages and 512 mappings.
+
+### MAP_SET `0x0602`
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 8 | `target` | Owner's sender id |
+| 8 | 4 | `generation` | The generation the sender saw; 0 if unknown |
+| 12 | 4 | `id` | Mapping id; 0 for add |
+| 16 | 1 | `op` | 0 add, 1 change, 2 remove, 3 enable (uses only `enabled`) |
+| 17 | 1 | `enabled` | |
+| 18 | 1 | `when_lost` | |
+| 19 | 1 | reserved | |
+| 20 | 12 | `gain`, `centre`, `range` | `f32` each |
+| 32 | 4 | `smooth_ms` | |
+| 36 | ... | `src`, `dst` | Identities, always sent, so a stale `id` or `generation` still lands by identity |
+
+Always `ACK_REQ`, retried like cues. The owner answers with `ACK`: 1 done (the next `MAP_DESCRIBE` carries the change, with a new generation), 2 unknown mapping (change, remove or enable of something that is not there), 3 refused (the user turned off remote edits in the console, or the table is full), 5 malformed. A resend of an applied set gets the same status and changes nothing. A viewer sends `MAP_SET` unicast to the owner, which acks within 20 ms on the same Mac and sends the new `MAP_DESCRIBE` at once.
+
+### Owner restart
+
+When the owner's `BYE` or 3.5 s of silence is seen, viewers mark every entry "owner away" and keep showing the table. When the owner's `HELLO` arrives it sends `MAP_DESCRIBE` for its new generation within 1 s, and viewers replace the table. A restarted owner starts at a generation above any it published before (it persists the last one, or uses the wall clock in seconds), so viewers never mistake the new table for an old one.
 
 ## Transports
 
@@ -527,6 +611,7 @@ The bytes in slots and rings are the same messages as on UDP, so a bridge forwar
 |---|---|---|---|
 | Latest wins | `CLOCK`, `PRESENCE`, `CAPABILITIES`, `PARAM_VALUES`, `COLOURS`, `LEVELS`, `DECK` | Receiver keeps the newest `seq` per (sender, type, feed or key) and drops anything older | Ignored: the next one replaces it. `CLOCK` is re-anchored, so a gap costs nothing |
 | Paged state | `PORTS`, `PARAM_DESCRIBE` | By `generation` and `page` | Missing pages after 500 ms: `QUERY` |
+| Retained state | `STATE` | By `rev` per (sender, topic) | Re-sent on join, on `QUERY`, and every 3 s |
 | Lease | `PARAM_SUBSCRIBE` | Newest wins | Renewed every 2 s, lapses at 5 s, so two losses in a row are fine |
 | Newest-wins events | `PARAM_SET` (continuous) | Newest `seq` per (sender, key) wins | Ignored: the user's next move resends |
 | Acknowledged events | `CUE_GO`, `SCENE_GO`, `PARAM_SET` (discrete) | Applied in arrival order; timing comes from `at_beat`/`at_ns`, not order | Resent until `ACK`, deduplicated by `(sender, seq)` |

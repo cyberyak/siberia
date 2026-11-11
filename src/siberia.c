@@ -47,7 +47,10 @@ typedef struct {
   uint32_t version;
   siberia_format format;
   uint32_t slot_count;
-  _Atomic uint32_t closed;
+  _Atomic uint32_t closed; /* 1: publisher gone, 2: replaced by a newer generation */
+  uint32_t generation;
+  _Atomic uint32_t meta_seq; /* seqlock: odd while the publisher writes meta */
+  siberia_stream_meta meta;
   _Alignas(CACHE_LINE) _Atomic uint64_t latest; /* sequence << 8 | slot; 0 before the first frame */
   _Alignas(CACHE_LINE) slot_info slots[MAX_SLOTS];
   reader_entry readers[MAX_READERS];
@@ -94,6 +97,7 @@ struct siberia_publisher {
   uint32_t next;
   uint64_t sequence;
   char path[1024];
+  char name[SIBERIA_NAME_MAX + 1];
 };
 
 struct siberia_subscriber {
@@ -103,9 +107,11 @@ struct siberia_subscriber {
   dispatch_semaphore_t cancelled;
   IOSurfaceRef surfaces[MAX_SLOTS];
   reader_entry *me;
+  uint32_t slot_count; /* cached at connect: the shared block is publisher-writable */
   _Atomic uint32_t dead;
   _Atomic uint32_t held;
   uint64_t last;
+  char name[SIBERIA_NAME_MAX + 1];
 };
 
 uint64_t siberia_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -117,6 +123,7 @@ const char *siberia_status_text(int s) {
     case SIBERIA_NO_FREE_SLOT: return "no free buffer";
     case SIBERIA_BUSY: return "a frame is already held";
     case SIBERIA_CLOSED: return "the publisher has gone";
+    case SIBERIA_RESIZED: return "the stream was recreated; reconnect";
     case SIBERIA_ERR_ARGUMENT: return "invalid argument";
     case SIBERIA_ERR_NAME_TAKEN: return "that stream name is in use";
     case SIBERIA_ERR_NOT_FOUND: return "no such stream";
@@ -305,9 +312,21 @@ static void publisher_messages(void *ctx) {
   }
 }
 
+static void meta_read(const control_block *c, siberia_stream_meta *out) {
+  uint32_t a, b;
+  do {
+    a = atomic_load(&c->meta_seq);
+    *out = c->meta;
+    atomic_thread_fence(memory_order_acquire);
+    b = atomic_load(&c->meta_seq);
+  } while ((a & 1) || a != b);
+}
+
+static void siberia_publisher_meta_copy(const siberia_publisher *p, siberia_stream_meta *out) { meta_read(p->ctl, out); }
+
 static void signal_cancelled_ctx(void *ctx) { dispatch_semaphore_signal(((siberia_publisher *)ctx)->cancelled); }
 
-int siberia_publisher_create(const char *name, const siberia_format *f, int max_subscribers, siberia_publisher **out) {
+static int publisher_make(const char *name, const siberia_format *f, int max_subscribers, uint32_t generation, const siberia_stream_meta *meta, int replacing, siberia_publisher **out) {
   static _Atomic uint32_t counter;
   if (!out || !siberia__valid_name(name) || !f || !f->width || !f->height || !f->bytes_per_pixel || !f->pixel_format || max_subscribers < 1 || max_subscribers > MAX_READERS) return SIBERIA_ERR_ARGUMENT;
   siberia_publisher *p = calloc(1, sizeof *p);
@@ -317,12 +336,16 @@ int siberia_publisher_create(const char *name, const siberia_format *f, int max_
   char service[128];
   int status = SIBERIA_ERR_SYSTEM;
   p->writing = NO_SLOT;
+  snprintf(p->name, sizeof p->name, "%s", name);
   p->max_readers = max_subscribers;
   if (mach_make_memory_entry_64(task, &size, 0, MAP_MEM_NAMED_CREATE | VM_PROT_DEFAULT, &p->memory, MACH_PORT_NULL) != KERN_SUCCESS) goto fail;
   if (!(p->ctl = map_control(p->memory))) goto fail;
   p->ctl->magic = MAGIC;
   p->ctl->version = SIBERIA_VERSION;
   p->ctl->format = *f;
+  p->ctl->generation = generation;
+  if (meta) p->ctl->meta = *meta;
+  else p->ctl->meta.color_space = f->color_space;
   p->ctl->slot_count = (uint32_t)max_subscribers + 2;
   for (uint32_t i = 0; i < p->ctl->slot_count; i++) if (!(p->surfaces[i] = make_surface(f))) goto fail;
   if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &p->service) != KERN_SUCCESS) goto fail;
@@ -333,6 +356,7 @@ int siberia_publisher_create(const char *name, const siberia_format *f, int max_
   if (bootstrap_register(bootstrap_port, service, p->service) != KERN_SUCCESS) goto fail;
 #pragma clang diagnostic pop
   if (siberia__entry_path("siberia", name, p->path, sizeof p->path)) goto fail;
+  if (replacing) unlink(p->path);
   if ((status = siberia__claim_name(p->path, service)) != SIBERIA_OK) { p->path[0] = 0; goto fail; }
   p->queue = dispatch_queue_create("siberia.publisher", DISPATCH_QUEUE_SERIAL);
   p->cancelled = dispatch_semaphore_create(0);
@@ -348,10 +372,41 @@ fail:
   return status;
 }
 
+int siberia_publisher_create(const char *name, const siberia_format *f, int max_subscribers, siberia_publisher **out) {
+  return publisher_make(name, f, max_subscribers, 1, NULL, 0, out);
+}
+
+int siberia_publisher_replace(siberia_publisher *old, const siberia_format *f, int max_subscribers, siberia_publisher **out) {
+  if (!old || !out || !old->name[0]) return SIBERIA_ERR_ARGUMENT;
+  siberia_stream_meta meta;
+  siberia_publisher_meta_copy(old, &meta);
+  siberia_publisher *n = NULL;
+  int status = publisher_make(old->name, f, max_subscribers, old->ctl->generation + 1, &meta, 1, &n);
+  if (status != SIBERIA_OK) return status;
+  old->path[0] = 0; /* the entry now belongs to the new publisher */
+  atomic_store(&old->ctl->closed, 2);
+  siberia_publisher_destroy(old);
+  *out = n;
+  return SIBERIA_OK;
+}
+
+int siberia_publisher_set_meta(siberia_publisher *p, const siberia_stream_meta *m) {
+  if (!p || !m) return SIBERIA_ERR_ARGUMENT;
+  uint32_t seq = atomic_load(&p->ctl->meta_seq);
+  atomic_store(&p->ctl->meta_seq, seq + 1);
+  p->ctl->meta = *m;
+  p->ctl->meta.app[sizeof m->app - 1] = 0;
+  p->ctl->meta.tag[sizeof m->tag - 1] = 0;
+  atomic_store(&p->ctl->meta_seq, seq + 2);
+  return SIBERIA_OK;
+}
+
+uint32_t siberia_publisher_generation(const siberia_publisher *p) { return p ? p->ctl->generation : 0; }
+
 void siberia_publisher_destroy(siberia_publisher *p) {
   if (!p) return;
   mach_port_t task = mach_task_self();
-  if (p->ctl) atomic_store(&p->ctl->closed, 1);
+  if (p->ctl) { uint32_t zero = 0; atomic_compare_exchange_strong(&p->ctl->closed, &zero, 1); }
   if (p->source) {
     dispatch_source_cancel(p->source);
     dispatch_semaphore_wait(p->cancelled, DISPATCH_TIME_FOREVER);
@@ -442,15 +497,12 @@ static void subscriber_messages(void *ctx) {
   }
 }
 
-int siberia_subscriber_connect(const char *name, siberia_subscriber **out) {
-  if (!out || !siberia__valid_name(name)) return SIBERIA_ERR_ARGUMENT;
+static int connect_into(siberia_subscriber *s, const char *name) {
   char path[1024], service[128];
   int pid, status = SIBERIA_ERR_SYSTEM;
   mach_port_t task = mach_task_self(), reply = MACH_PORT_NULL, memory = MACH_PORT_NULL, previous = MACH_PORT_NULL;
   if (siberia__entry_path("siberia", name, path, sizeof path)) return SIBERIA_ERR_SYSTEM;
   if (siberia__read_entry(path, &pid, service, sizeof service) || !siberia__pid_alive(pid)) return SIBERIA_ERR_NOT_FOUND;
-  siberia_subscriber *s = calloc(1, sizeof *s);
-  if (!s) return SIBERIA_ERR_SYSTEM;
   if (bootstrap_look_up(bootstrap_port, service, &s->service) != KERN_SUCCESS) { status = SIBERIA_ERR_NOT_FOUND; goto fail; }
   if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &s->token) != KERN_SUCCESS) goto fail;
   if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &reply) != KERN_SUCCESS) goto fail;
@@ -486,7 +538,9 @@ int siberia_subscriber_connect(const char *name, siberia_subscriber **out) {
   if (s->ctl->magic != MAGIC || s->ctl->version != SIBERIA_VERSION) { status = SIBERIA_ERR_VERSION; goto fail; }
   if (in.connected.reader < 0 || in.connected.reader >= MAX_READERS) goto fail;
   s->me = &s->ctl->readers[in.connected.reader];
-  for (uint32_t i = 0; i < s->ctl->slot_count; i++) if (!s->surfaces[i]) goto fail;
+  s->slot_count = s->ctl->slot_count;
+  if (s->slot_count > MAX_SLOTS) { status = SIBERIA_ERR_VERSION; goto fail; }
+  for (uint32_t i = 0; i < s->slot_count; i++) if (!s->surfaces[i]) goto fail;
 
   s->cancelled = dispatch_semaphore_create(0);
   s->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, s->token, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -497,16 +551,24 @@ int siberia_subscriber_connect(const char *name, siberia_subscriber **out) {
   /* Notifies us if the publisher crashes. */
   if (mach_port_request_notification(task, s->service, MACH_NOTIFY_DEAD_NAME, 1, s->token, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous) != KERN_SUCCESS) atomic_store(&s->dead, 1);
   mach_port_mod_refs(task, reply, MACH_PORT_RIGHT_RECEIVE, -1);
-  *out = s;
   return SIBERIA_OK;
 fail:
   if (reply) mach_port_mod_refs(task, reply, MACH_PORT_RIGHT_RECEIVE, -1);
-  siberia_subscriber_close(s);
   return status;
 }
 
-void siberia_subscriber_close(siberia_subscriber *s) {
-  if (!s) return;
+int siberia_subscriber_connect(const char *name, siberia_subscriber **out) {
+  if (!out || !siberia__valid_name(name)) return SIBERIA_ERR_ARGUMENT;
+  siberia_subscriber *s = calloc(1, sizeof *s);
+  if (!s) return SIBERIA_ERR_SYSTEM;
+  snprintf(s->name, sizeof s->name, "%s", name);
+  int status = connect_into(s, name);
+  if (status != SIBERIA_OK) { siberia_subscriber_close(s); return status; }
+  *out = s;
+  return SIBERIA_OK;
+}
+
+static void teardown(siberia_subscriber *s) {
   mach_port_t task = mach_task_self();
   if (s->me) atomic_store(&s->me->claimed, NO_SLOT);
   if (s->source) {
@@ -519,21 +581,49 @@ void siberia_subscriber_close(siberia_subscriber *s) {
   if (s->service) mach_port_deallocate(task, s->service);
   for (int i = 0; i < MAX_SLOTS; i++) if (s->surfaces[i]) CFRelease(s->surfaces[i]);
   unmap_control(s->ctl);
+  char name[SIBERIA_NAME_MAX + 1];
+  memcpy(name, s->name, sizeof name);
+  memset(s, 0, sizeof *s);
+  memcpy(s->name, name, sizeof name);
+}
+
+void siberia_subscriber_close(siberia_subscriber *s) {
+  if (!s) return;
+  teardown(s);
   free(s);
 }
 
-void siberia_subscriber_format(const siberia_subscriber *s, siberia_format *out) { if (s && out) *out = s->ctl->format; }
+int siberia_subscriber_reconnect(siberia_subscriber *s) {
+  if (!s) return SIBERIA_ERR_ARGUMENT;
+  teardown(s);
+  int status = connect_into(s, s->name);
+  if (status != SIBERIA_OK) { teardown(s); return status; }
+  return SIBERIA_OK;
+}
+
+int siberia_subscriber_meta(const siberia_subscriber *s, siberia_stream_meta *out) {
+  if (!s || !s->ctl || !out) return SIBERIA_ERR_ARGUMENT;
+  meta_read(s->ctl, out);
+  return SIBERIA_OK;
+}
+
+uint32_t siberia_subscriber_generation(const siberia_subscriber *s) { return s && s->ctl ? s->ctl->generation : 0; }
+
+void siberia_subscriber_format(const siberia_subscriber *s, siberia_format *out) { if (s && s->ctl && out) *out = s->ctl->format; }
 
 int siberia_subscriber_acquire(siberia_subscriber *s, siberia_frame *frame) {
   if (!s || !frame) return SIBERIA_ERR_ARGUMENT;
   if (atomic_load_explicit(&s->held, memory_order_acquire)) return SIBERIA_BUSY;
-  if (atomic_load_explicit(&s->dead, memory_order_relaxed) || atomic_load_explicit(&s->ctl->closed, memory_order_relaxed)) return SIBERIA_CLOSED;
+  if (!s->ctl) return SIBERIA_CLOSED;
+  uint32_t closed = atomic_load_explicit(&s->ctl->closed, memory_order_relaxed);
+  if (closed == 2) return SIBERIA_RESIZED;
+  if (closed || atomic_load_explicit(&s->dead, memory_order_relaxed)) return SIBERIA_CLOSED;
   control_block *c = s->ctl;
   for (int attempt = 0; attempt < 64; attempt++) {
     uint64_t latest = atomic_load(&c->latest), sequence = latest >> SLOT_BITS;
     if (!latest || sequence == s->last) return SIBERIA_NO_NEW_FRAME;
     int slot = (int)(latest & ((1u << SLOT_BITS) - 1));
-    if (slot >= (int)c->slot_count) return SIBERIA_ERR_SYSTEM;
+    if (slot >= (int)s->slot_count) return SIBERIA_ERR_SYSTEM;
 #ifdef SIBERIA_TEST_YIELD
     sched_yield(); /* widens the race the recheck below exists to catch */
 #endif
@@ -570,5 +660,5 @@ void siberia_subscriber_report_refresh(siberia_subscriber *s, uint64_t next_refr
   if (s) atomic_store_explicit(&s->me->next_refresh_ns, next_refresh_ns, memory_order_relaxed);
 }
 
-int siberia_subscriber_slot_count(const siberia_subscriber *s) { return s ? (int)s->ctl->slot_count : 0; }
-IOSurfaceRef siberia_subscriber_surface(const siberia_subscriber *s, int slot) { return s && slot >= 0 && slot < (int)s->ctl->slot_count ? s->surfaces[slot] : NULL; }
+int siberia_subscriber_slot_count(const siberia_subscriber *s) { return s && s->ctl ? (int)s->slot_count : 0; }
+IOSurfaceRef siberia_subscriber_surface(const siberia_subscriber *s, int slot) { return s && s->ctl && slot >= 0 && slot < (int)s->slot_count ? s->surfaces[slot] : NULL; }

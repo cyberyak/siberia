@@ -13,6 +13,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "siberia_map.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,9 @@ extern "C" {
 #define SBUS_GROUP "239.255.83.66"
 #define SBUS_NAME_MAX 63
 #define SBUS_KEY_MAX 47
+#define SBUS_STATE_TOPIC_MAX 63    /* STATE topic, dot-separated */
+#define SBUS_STATE_CHUNK 1000      /* STATE bytes per page; fixed, so a page count can be checked */
+#define SBUS_STATE_MAX_JSON 65536  /* STATE payload over all pages */
 
 enum {
   SBUS_HELLO = 0x0101, SBUS_BYE = 0x0102, SBUS_PRESENCE = 0x0103, SBUS_CAPABILITIES = 0x0104,
@@ -33,13 +37,16 @@ enum {
   SBUS_CLOCK = 0x0201,
   SBUS_PARAM_DESCRIBE = 0x0301, SBUS_PARAM_VALUES = 0x0302, SBUS_PARAM_SET = 0x0303, SBUS_PARAM_SUBSCRIBE = 0x0304,
   SBUS_CUE_GO = 0x0401, SBUS_SCENE_GO = 0x0402,
+  SBUS_MAP_DESCRIBE = 0x0601, SBUS_MAP_SET = 0x0602,
   SBUS_COLOURS = 0x0501, SBUS_LEVELS = 0x0502, SBUS_ONSET = 0x0503, SBUS_DECK = 0x0504,
+  SBUS_STATE = 0x0603,
   /* Pseudo types delivered only as events, never on the wire. */
   SBUS_EV_PEER_UP = 0x7001, SBUS_EV_PEER_DOWN = 0x7002, SBUS_EV_MASTER = 0x7003
 };
 enum { SBUS_FLAG_ACK_REQ = 1, SBUS_FLAG_AUTH = 2, SBUS_FLAG_RESEND = 4, SBUS_FLAG_UNICAST = 8 };
 enum { SBUS_ROLE_CLOCK_SOURCE = 1, SBUS_ROLE_CLOCK_FOLLOWER = 2, SBUS_ROLE_CUE_SENDER = 4, SBUS_ROLE_CUE_RECEIVER = 8,
-       SBUS_ROLE_PARAM_PUBLISHER = 16, SBUS_ROLE_PARAM_CONTROLLER = 32, SBUS_ROLE_FEED_PUBLISHER = 64, SBUS_ROLE_FEED_SUBSCRIBER = 128 };
+       SBUS_ROLE_PARAM_PUBLISHER = 16, SBUS_ROLE_PARAM_CONTROLLER = 32, SBUS_ROLE_FEED_PUBLISHER = 64, SBUS_ROLE_FEED_SUBSCRIBER = 128,
+       SBUS_ROLE_MAP_OWNER = 256, SBUS_ROLE_MAP_VIEWER = 512 };
 enum { SBUS_ACK_ACCEPTED = 0, SBUS_ACK_DONE = 1, SBUS_ACK_UNKNOWN_KEY = 2, SBUS_ACK_REFUSED = 3, SBUS_ACK_STALE = 4, SBUS_ACK_MALFORMED = 5 };
 enum { SBUS_PARAM_FLOAT = 0, SBUS_PARAM_INT = 1, SBUS_PARAM_BOOL = 2, SBUS_PARAM_ENUM = 3, SBUS_PARAM_TRIGGER = 4, SBUS_PARAM_COLOUR = 5 };
 enum { SBUS_PF_WRITABLE = 1, SBUS_PF_BIPOLAR = 2 };
@@ -105,9 +112,26 @@ typedef struct {
     struct { uint64_t onset_ns, onset_local_ns; double beat; float strength; uint8_t kind; char feed[64]; } onset;
     struct { uint64_t frame_ns, frame_local_ns; uint8_t layout, w, h, format; char feed[64]; uint16_t nbytes; uint8_t data[1100]; } colours;
     struct { uint32_t generation; int count; } ports; /* a peer's complete PORTS list arrived: sbus_peer_ports() */
+    struct { sbm_set set; uint32_t id; uint8_t status; } mset;           /* MAP_SET applied (owner) */
+    struct { uint32_t generation; int count; int owner_away; } map;      /* MAP_DESCRIBE: a generation completed (viewer) */
     struct { uint64_t block_ns; uint8_t count, flags; float rms, peak, bands[32]; char feed[64]; } levels;
+    /* json is malloc'd, NUL-terminated, owned by whoever polled it: call sbus_event_free() */
+    struct { char topic[64]; uint32_t rev, json_len; char *json; uint64_t ts_local_ns; } state;
   } u;
 } sbus_event;
+/* Releases what an event owns (the STATE payload). Safe on any event, and to call twice. */
+void sbus_event_free(sbus_event *ev);
+
+typedef struct {
+  int is_owner;           /* this peer owns the mappings */
+  int owned_elsewhere;    /* wanted to own, another peer does: stay a viewer, show "mapping owned by <owner_name>" */
+  uint64_t owner;         /* sender id of the owner (own id if is_owner), 0 unknown */
+  char owner_name[64];
+  uint32_t generation;
+  int count;
+  int complete;           /* viewer: a complete generation is held */
+  int owner_away;         /* viewer: the owner left; the table is kept */
+} sbus_map_status;
 
 uint64_t sbus_now_ns(void);
 int sbus_addr_is_lan(uint32_t addr_net_order); /* 1 for loopback, 10/8, 172.16/12, 192.168/16, 169.254/16 */
@@ -188,8 +212,31 @@ int sbus_send_colours(sbus *b, const char *feed, int layout, int w, int h, int f
 int sbus_send_levels(sbus *b, const char *feed, uint64_t block_ns, int count, const float *bands, float rms, float peak, int flags);
 int sbus_send_onset(sbus *b, const char *feed, uint64_t onset_ns, float strength, int kind);
 
+/* STATE (docs/bus-spec.md): named JSON, retained per sender and topic, re-sent to peers that join.
+ * publish: topic 1-63 chars of [A-Za-z0-9._-] (dot-separated), json valid UTF-8 of 1..SBUS_STATE_MAX_JSON bytes
+ * (larger than one packet is paged by the library). Returns the revision (>0) or -1.
+ * subscribe: events (type SBUS_STATE) for topics starting with prefix ("" = all); cached values are delivered at once.
+ * get: copies the latest cached value of (sender, topic) (own id included) into out (NUL-terminated); returns its length,
+ *      -1 when unknown, -2 when out is too small. ts_ns (optional) gets the sender's publish time on its clock. */
+int sbus_state_publish(sbus *b, const char *topic, const char *json, size_t len);
+int sbus_state_subscribe(sbus *b, const char *prefix);
+int sbus_state_get(sbus *b, uint64_t sender, const char *topic, char *out, size_t size, uint64_t *ts_ns);
+
 /* Test hook: drop the next n messages of this type on send (simulated loss). */
 void sbus_test_drop(sbus *b, int type, int n);
+
+/* Mappings (spec "Mappings"). The owner (the console) keeps the table; viewers (roles |= SBUS_ROLE_MAP_VIEWER)
+ * rebuild it from MAP_DESCRIBE pages and ask for edits with MAP_SET. */
+int sbus_map_own(sbus *b, int remote_edits, uint32_t generation); /* 0 ok; -1 another owner is on the bus (stay a viewer). generation 0 = wall clock seconds */
+void sbus_map_remote_edits(sbus *b, int on);
+int sbus_map_apply(sbus *b, const sbm_set *s, uint32_t *id);      /* owner's own edit; returns an SBM_ACK_* status, publishes */
+int sbus_map_send(sbus *b, uint64_t owner, const sbm_set *s);      /* viewer: acknowledged MAP_SET to the owner (0 = the known one); seq or -1; poll sbus_cue_state(seq) */
+/* Same from text: "op=add|change|remove|enable [id=N] [enabled=0|1] [gain=F] [centre=F] [range=F] [smooth=MS] [lost=hold|centre|zero]
+ * src=KIND|PROJECT|TAG|KEY dst=KIND|PROJECT|TAG|KEY", KIND param|cv|feed|cue. Returns the seq or -1. */
+int sbus_map_send_text(sbus *b, uint64_t owner, const char *text);
+int sbus_map_info(sbus *b, sbus_map_status *out);
+int sbus_map_get(sbus *b, int index, sbm_mapping *out);            /* 0 ok, -1 out of range */
+int sbus_map_json(sbus *b, char *out, size_t size);                /* the table as JSON */
 
 #ifdef __cplusplus
 }
