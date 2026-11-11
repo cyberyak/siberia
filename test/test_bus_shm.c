@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
   /* drop what the sniffer heard so far (discovery is allowed on UDP); count clock, parameter and cue types from here */
   uint8_t buf[2048]; while (recv(sn, buf, sizeof buf, MSG_DONTWAIT) > 0) {}
   int udp_data = 0, udp_clock = 0;
-  uint64_t tn = sbus_now_ns(); int sent = 0, cue_seq = -1;
+  uint64_t tn = sbus_now_ns(); int sent = 0, cue_seq = -1, exp = 0, conf = 0, ref = 0;
   while (sent < SETS) {
     sbus_event ev; while (sbus_poll(b, &ev, 0)) {}
     if (sbus_now_ns() - tn >= 10000000ull) { tn = sbus_now_ns(); sbus_param_set(b, master, "level", (float)(sent % 10) / 10, 0, 1); sent++; }
@@ -104,10 +104,10 @@ int main(int argc, char **argv) {
       if (type == SBUS_CLOCK) udp_clock++;
       if (type == SBUS_PARAM_SET || type == SBUS_CUE_GO || type == SBUS_ACK) udp_data++;
     }
+    if (cue_seq >= 0 && !conf) sbus_cue_state(b, (uint32_t)cue_seq, &exp, &conf, &ref);
     usleep(500);
   }
   for (int i = 0; i < 40; i++) { sbus_event ev; while (sbus_poll(b, &ev, 20)) {} }
-  int exp = 0, conf = 0, ref = 0; sbus_cue_state(b, (uint32_t)cue_seq, &exp, &conf, &ref);
   while (recv(sn, buf, sizeof buf, MSG_DONTWAIT) > 0) {
     int type = buf[6] | (buf[7] << 8);
     if (type == SBUS_CLOCK) udp_clock++;
