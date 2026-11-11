@@ -8,7 +8,9 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from siberia_bus import Bus, ROLE_CLOCK_SOURCE, ROLE_CUE_RECEIVER, ROLE_PARAM_PUBLISHER, ROLE_CLOCK_FOLLOWER, ROLE_CUE_SENDER, ROLE_PARAM_CONTROLLER
 
-PORT = 47950 + os.getpid() % 40
+# The master child must use the follower's port: the follower picks it and passes it down.
+PORT = int(os.environ.get("SBUS_TEST_PORT") or 47950 + os.getpid() % 40)
+os.environ["SBUS_TEST_PORT"] = str(PORT)
 
 
 def master():

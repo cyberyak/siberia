@@ -4,7 +4,9 @@ const path = require('path');
 const { spawn } = require('child_process');
 const addonPath = path.resolve(process.argv[2] || 'build/siberia_bus_node.node');
 const addon = require(addonPath);
-const PORT = 47900 + (process.pid % 40);
+// The master child must use the follower's port: the follower picks it and passes it down.
+const PORT = Number(process.env.SBUS_TEST_PORT) || 47900 + (process.pid % 40);
+process.env.SBUS_TEST_PORT = String(PORT);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cfg = (app, extra) => Object.assign({ app, name: app, project: 't', tag: '', port: PORT, clockRank: 0, roles: 0 }, extra);
 
