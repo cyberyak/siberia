@@ -18,8 +18,8 @@ static void print_ports(sbus *b) {
     printf("  ports %016" PRIx64 " %s \"%s\"\n", p[i].sender, p[i].app, st);
     for (int k = 0; k < cnt[i]; k++) {
       const sbus_port *q = &all[i][k];
-      printf("    %s %-8s %-7s %s%s%s%s%s\n", DIR[q->direction], sbus_kind_name(q->kind), STAT[q->status > 2 ? 2 : q->status], q->name,
-             q->project[0] ? " [" : "", q->project, q->tag[0] ? " / " : "", q->tag);
+      printf("    %s %-8s %-7s %s%s%s%s%s%s\n", DIR[q->direction], sbus_kind_name(q->kind), STAT[q->status > 2 ? 2 : q->status], q->name,
+             q->project[0] ? " [" : "", q->project, q->tag[0] ? " / " : "", q->tag, q->project[0] ? "]" : "");
     }
   }
   for (int i = 0; i < n; i++) for (int k = 0; k < cnt[i]; k++) {

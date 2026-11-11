@@ -33,14 +33,14 @@ def follower():
         b = Bus("pyfollower", "Py follower", "t", port=PORT,
                 roles=ROLE_CLOCK_FOLLOWER | ROLE_CUE_SENDER | ROLE_PARAM_CONTROLLER)
         peer = None
+        got = []  # PORTS callbacks may fire during discovery already
+        b.on_ports(lambda sender, info: got.append((sender, info)))
         end = time.time() + 6
         while time.time() < end and not peer:
             list(b.events(50))
             peer = next((p for p in b.peers() if p["app"] == "pymaster"), None)
         assert peer, "discovery of the python master"
         # PORTS: the master's list arrives through on_ports, with the unknown kind kept as a number in JSON
-        got = []
-        b.on_ports(lambda sender, info: got.append((sender, info)))
         b.ports([{"direction": "in", "kind": "stream", "name": "main", "project": "t", "status": "stale"}], "Py follower")
         end = time.time() + 3
         while time.time() < end and not got:
