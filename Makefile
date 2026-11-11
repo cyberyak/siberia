@@ -72,6 +72,15 @@ build/cv: tools/cv.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/cv.c build/libsiberia.a $(FRAMEWORKS) -o $@
 build/audio: tools/audio.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/audio.c build/libsiberia.a $(FRAMEWORKS) -framework AudioToolbox -framework CoreAudio -lm -o $@
+build/audio-bench: tools/audio_bench.c build/libsiberia.a
+	$(CC) $(CFLAGS) tools/audio_bench.c build/libsiberia.a $(FRAMEWORKS) -framework AudioToolbox -framework CoreAudio -o $@
+# The audio latency table (about 3 minutes) and, separately, the 10 minute soak. Neither is in make test.
+bench-audio: build/audio-bench
+	build/audio-bench run --secs 60
+	build/audio-bench matrix --secs 10
+soak-audio: build/audio-bench
+	build/audio-bench soak
+.PHONY: bench-audio soak-audio
 build/cv-osc: tools/cv_osc.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/cv_osc.c build/libsiberia.a $(FRAMEWORKS) -o $@
 # The binding, under plain Node. It uses the Electron test's Node and build.
@@ -81,11 +90,11 @@ test-binding:
 	$(NODE) bindings/electron/test.js experiments/electron-test/build/addon.node
 .PHONY: test-binding
 # Siberia Bus (docs/bus-spec.md): library, monitor, shared lib for the bindings, tests.
-build/siberia_bus.o: src/siberia_bus.c include/siberia_bus.h | build
+build/siberia_bus.o: src/siberia_bus.c src/siberia_bus_shm.h include/siberia_bus.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 build/libsiberia_bus.a: build/siberia_bus.o
 	libtool -static -o $@ $^
-build/libsiberia_bus.dylib: src/siberia_bus.c include/siberia_bus.h | build
+build/libsiberia_bus.dylib: src/siberia_bus.c src/siberia_bus_shm.h include/siberia_bus.h | build
 	$(CC) $(CFLAGS) -dynamiclib -fPIC src/siberia_bus.c -o $@
 build/bus-monitor: tools/bus_monitor.c build/libsiberia_bus.a
 	$(CC) $(CFLAGS) tools/bus_monitor.c build/libsiberia_bus.a -o $@
@@ -93,6 +102,13 @@ build/test_bus: test/test_bus.c build/libsiberia_bus.a
 	$(CC) $(CFLAGS) test/test_bus.c build/libsiberia_bus.a -o $@
 # Loopback multicast; BUS_CLOCK_SECONDS=600 runs the full 10 minute clock check.
 BUS_CLOCK_SECONDS ?= 20
+build/test_bus_shm: test/test_bus_shm.c build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_bus_shm.c build/libsiberia_bus.a -o $@
+# Shared-memory transport (SIB-29): shm, then the two UDP fallbacks.
+test-bus-shm: build/test_bus_shm
+	build/test_bus_shm shm
+	build/test_bus_shm udp
+	build/test_bus_shm nodir
 test-bus: build/test_bus build/bus-monitor build/libsiberia_bus.dylib
 	build/test_bus $(BUS_CLOCK_SECONDS)
 	python3 bindings/python/test_bus.py
@@ -102,4 +118,4 @@ test-bus-node: build/libsiberia_bus.a
 NODE_INCLUDE ?= $(shell dirname $$(dirname $$(command -v node)))/include/node
 build/siberia_bus_node.node: bindings/node/siberia_bus_node.c build/libsiberia_bus.a
 	$(CC) -std=c11 -O2 -Wall -Wextra -Iinclude -I$(NODE_INCLUDE) -DNODE_GYP_MODULE_NAME=siberia_bus_node -bundle -undefined dynamic_lookup bindings/node/siberia_bus_node.c build/libsiberia_bus.a -o $@
-.PHONY: test-bus test-bus-node
+.PHONY: test-bus test-bus-node test-bus-shm

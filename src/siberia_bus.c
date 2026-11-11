@@ -12,6 +12,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include "siberia_bus_shm.h"
 
 #define MAX_PEERS 32
 #define MAX_PARAMS 128
@@ -75,6 +76,7 @@ typedef struct {
   uint16_t lw_type[8]; uint32_t lw_seq[8]; int lw_n;
   uint32_t dd_seq[64]; uint8_t dd_status[64]; int dd_n, dd_pos;
   tsample ts[16]; int ts_n, ts_pos; uint64_t last_ping_ns; int pings;
+  int via_shm; /* its messages arrive through shared memory: UDP copies are dropped */
   rparam rp[MAX_PARAMS]; int rp_n; uint32_t rp_gen; uint32_t rp_mask; int rp_pages; int rp_complete;
   /* PORTS: pt* = the generation being collected, ports* = the last complete one */
   sbus_port pt[SBUS_MAX_PORTS], ports[SBUS_MAX_PORTS]; char pt_state[64], pstate[64];
@@ -90,7 +92,11 @@ typedef struct {
 } pending;
 static const int RESEND_MS[5] = {20, 40, 80, 160, 320};
 
+typedef struct { int used; uint64_t id; uint32_t pid; shm_seg *seg; struct sockaddr_un ka; } shmlink;
+
 struct sbus {
+  /* shared memory transport (src/siberia_bus_shm.h); seg NULL = off, UDP only */
+  shm_seg *seg; shm_reg *reg; int reg_slot, ksock; char shm_dir[256]; shmlink links[MAX_PEERS]; uint64_t shm_scan_ns;
   sbus_config cfg; char app[64], name[64], project[64], tag[64];
   uint64_t id, host_id; uint32_t seq; uint16_t uport;
   int msock, usock; struct sockaddr_in group;
@@ -133,9 +139,31 @@ static size_t build(sbus *b, int type, int flags, const uint8_t *payload, size_t
   if (seq_out) *seq_out = s;
   return w.err ? 0 : w.n;
 }
+/* ---- shared memory glue ---- */
+static shmlink *link_for(sbus *b, uint64_t id) {
+  for (int i = 0; i < MAX_PEERS; i++) if (b->links[i].used && b->links[i].id == id) return &b->links[i];
+  return NULL;
+}
+static void shm_put(sbus *b, shmlink *l, const uint8_t *buf, size_t len) {
+  if (!shm_ring_write(l->seg, buf, len)) return;
+  atomic_thread_fence(memory_order_seq_cst);
+  if (atomic_load(&l->seg->sleeping)) sendto(b->ksock, "k", 1, MSG_DONTWAIT, (const struct sockaddr *)&l->ka, l->ka.sun_len);
+}
+static void shm_put_all(sbus *b, const uint8_t *buf, size_t len) {
+  for (int i = 0; i < MAX_PEERS; i++) if (b->links[i].used) shm_put(b, &b->links[i], buf, len);
+}
+/* UDP is still needed for discovery, and for any peer we have no shared-memory link to (another Mac, or not linked yet). */
+static int udp_needed(sbus *b, int type) {
+  if (type == SBUS_HELLO || type == SBUS_BYE || type == SBUS_PRESENCE || type == SBUS_CAPABILITIES || type == SBUS_QUERY) return 1;
+  int any = 0;
+  for (int i = 0; i < MAX_PEERS; i++) if (b->peers[i].used) { any = 1; if (!link_for(b, b->peers[i].info.sender)) return 1; }
+  return !any;
+}
+
 static void raw_send(sbus *b, const uint8_t *buf, size_t len, const struct sockaddr_in *to) {
   int type = buf[6] | (buf[7] << 8);
   if (dropped(b, type)) return;
+  if (b->seg && !to) { shm_put_all(b, buf, len); if (!udp_needed(b, type)) return; }
   const struct sockaddr_in *dst = to ? to : &b->group;
   sendto(b->msock, buf, len, 0, (const struct sockaddr *)dst, sizeof *dst);
 }
@@ -438,6 +466,12 @@ int sbus_addr_is_lan(uint32_t a) { /* a: network byte order; spec Security: loop
   return (h >> 24) == 127 || (h >> 24) == 10 || (h >> 20) == 0xAC1 || (h >> 16) == 0xC0A8 || (h >> 16) == 0xA9FE;
 }
 static void unicast_to(sbus *b, peer *p, int type, const uint8_t *payload, size_t len) {
+  shmlink *l = p->via_shm ? link_for(b, p->info.sender) : NULL;
+  if (l) {
+    uint8_t buf[SBUS_MAX_MSG]; size_t n = build(b, type, SBUS_FLAG_UNICAST, payload, len, buf, NULL);
+    if (n && !dropped(b, type)) shm_put(b, l, buf, n);
+    return;
+  }
   if (p->uport && !sbus_addr_is_lan(p->addr.sin_addr.s_addr)) return; /* never send outside the LAN */
   struct sockaddr_in to = p->addr; to.sin_port = htons(p->uport);
   if (!p->uport) { send_msg(b, type, 0, payload, len, NULL); return; }
@@ -636,15 +670,16 @@ static void handle_ack(sbus *b, peer *p, R *r, uint64_t now) {
   push_event(b, &ev);
 }
 
-static void handle(sbus *b, const uint8_t *buf, size_t n, const struct sockaddr_in *src) {
+static void handle(sbus *b, const uint8_t *buf, size_t n, const struct sockaddr_in *src, int via_shm) {
   uint64_t now = sbus_now_ns();
-  if (!sbus_addr_is_lan(src->sin_addr.s_addr)) return; /* spec Security: drop non-private sources */
+  if (!via_shm && (!src || !sbus_addr_is_lan(src->sin_addr.s_addr))) return; /* spec Security: drop non-private sources; shm is same-user (0700 folder) */
   if (n < SBUS_HEADER || memcmp(buf, "SBUS", 4)) return;
   R h = {buf, n, 4, 0};
   unsigned major = r_u8(&h); r_u8(&h); unsigned type = r_u16(&h), flags = r_u16(&h), len = r_u16(&h);
   uint64_t sender = r_u64(&h); uint32_t seq = r_u32(&h); uint64_t t = r_u64(&h);
   if (sender == b->id) return;
   peer *p = find_peer(b, sender); int is_new = 0;
+  if (!via_shm && p && p->via_shm) return; /* already heard through shared memory */
   if (major != 1) { /* shown, never used */
     if (!p && (type == SBUS_HELLO || type == SBUS_PRESENCE)) { p = new_peer(b, sender); is_new = 1; }
     if (p) { p->info.incompatible = 1; p->info.last_seen_ns = now; snprintf(p->info.name, 64, "?"); if (is_new) { sbus_event ev; ev_base(&ev, SBUS_EV_PEER_UP, sender, 0, 0, 0, now); push_event(b, &ev); } }
@@ -656,7 +691,9 @@ static void handle(sbus *b, const uint8_t *buf, size_t n, const struct sockaddr_
     if (type != SBUS_HELLO && type != SBUS_PRESENCE) return;
     p = new_peer(b, sender); if (!p) return; is_new = 1;
   }
-  p->addr = *src; p->info.last_seen_ns = now;
+  if (src) p->addr = *src;
+  if (via_shm) p->via_shm = 1;
+  p->info.last_seen_ns = now;
   switch (type) {
   case SBUS_HELLO: case SBUS_PRESENCE: handle_hello(b, p, (int)type, &r, is_new, now); break;
   case SBUS_BYE: { sbus_event ev; ev_base(&ev, SBUS_EV_PEER_DOWN, sender, seq, 0, 0, now); push_event(b, &ev); p->used = 0;
@@ -710,24 +747,67 @@ static void tick(sbus *b, uint64_t now) {
   params_tick(b, now); pending_tick(b, now); ports_tick(b, now);
 }
 
+/* ---- shared memory: find peers in the registry, link and unlink ---- */
+static void shm_unlink_peer(sbus *b, shmlink *l, uint64_t now) {
+  peer *p = find_peer(b, l->id);
+  if (p) { sbus_event ev; ev_base(&ev, SBUS_EV_PEER_DOWN, l->id, 0, 0, 0, now); push_event(b, &ev); p->used = 0; if (b->master == l->id) b->master = 0; }
+  munmap(l->seg, sizeof(shm_seg)); l->used = 0;
+}
+static void shm_scan(sbus *b, uint64_t now) {
+  if (!b->seg || now - b->shm_scan_ns < 50000000ull) return;
+  b->shm_scan_ns = now;
+  for (int i = 0; i < MAX_PEERS; i++) {
+    shmlink *l = &b->links[i]; if (!l->used) continue;
+    int listed = 0;
+    for (int k = 0; k < SHM_REG; k++) if (atomic_load(&b->reg->ent[k].id) == l->id) listed = 1;
+    if (!listed || !shm_pid_alive(l->pid)) shm_unlink_peer(b, l, now);
+  }
+  for (int k = 0; k < SHM_REG; k++) {
+    shm_regent *e = &b->reg->ent[k]; uint64_t id = atomic_load(&e->id);
+    if (!id || id == b->id || atomic_load(&e->host) != b->host_id || link_for(b, id)) continue;
+    uint32_t pid = atomic_load(&e->pid); if (!shm_pid_alive(pid)) continue;
+    shmlink *l = NULL; for (int i = 0; i < MAX_PEERS; i++) if (!b->links[i].used) { l = &b->links[i]; break; }
+    if (!l) return;
+    char path[300]; shm_path(path, sizeof path, b->shm_dir, id, "seg");
+    shm_seg *sg = shm_map(path, sizeof(shm_seg), 0);
+    if (!sg) continue;                                   /* not ready yet: try again next scan */
+    if (sg->magic != SHM_MAGIC || sg->version != SHM_VERSION || sg->id != id) { munmap(sg, sizeof(shm_seg)); continue; } /* unknown version: UDP for that peer */
+    memset(l, 0, sizeof *l); l->used = 1; l->id = id; l->pid = pid; l->seg = sg;
+    shm_path(path, sizeof path, b->shm_dir, id, "k");
+    l->ka.sun_family = AF_UNIX; l->ka.sun_len = (uint8_t)sizeof l->ka; snprintf(l->ka.sun_path, sizeof l->ka.sun_path, "%s", path);
+    uint8_t pl[MAX_PAYLOAD], buf[SBUS_MAX_MSG]; size_t n = build(b, SBUS_HELLO, 0, pl, enc_hello(b, 1, pl), buf, NULL);
+    if (n) shm_put(b, l, buf, n);
+    n = build(b, SBUS_CAPABILITIES, 0, pl, enc_caps(b, pl), buf, NULL);
+    if (n) shm_put(b, l, buf, n);
+  }
+}
+static void shm_drain(sbus *b) {
+  uint8_t buf[SBUS_MAX_MSG + 8];
+  for (int i = 0; i < 256; i++) { size_t n = shm_ring_read(b->seg, buf); if (!n) break; handle(b, buf, n, NULL, 1); }
+}
+
 static void *thread_main(void *arg) {
   sbus *b = arg;
-  struct pollfd fds[2] = {{b->msock, POLLIN, 0}, {b->usock, POLLIN, 0}};
+  struct pollfd fds[3] = {{b->msock, POLLIN, 0}, {b->usock, POLLIN, 0}, {b->ksock, POLLIN, 0}};
   uint8_t buf[2048];
   pthread_mutex_lock(&b->mu);
   while (b->running) {
+    int wait = 2;
+    if (b->seg) { atomic_store(&b->seg->sleeping, 1); if (shm_ring_nonempty(b->seg)) wait = 0; }
     pthread_mutex_unlock(&b->mu);
-    int r = poll(fds, 2, 2);
+    int r = poll(fds, b->ksock >= 0 ? 3 : 2, wait);
     pthread_mutex_lock(&b->mu);
+    if (b->seg) { atomic_store(&b->seg->sleeping, 0); if (b->ksock >= 0) while (recv(b->ksock, buf, sizeof buf, MSG_DONTWAIT) > 0) {} shm_drain(b); }
     if (!b->running) break;
     if (r > 0) for (int k = 0; k < 2; k++) if (fds[k].revents & POLLIN) {
       for (int again = 0; again < 64; again++) {
         struct sockaddr_in src; socklen_t sl = sizeof src;
         ssize_t n = recvfrom(fds[k].fd, buf, sizeof buf, MSG_DONTWAIT, (struct sockaddr *)&src, &sl);
         if (n <= 0) break;
-        handle(b, buf, (size_t)n, &src);
+        handle(b, buf, (size_t)n, &src, 0);
       }
     }
+    shm_scan(b, sbus_now_ns());
     tick(b, sbus_now_ns());
   }
   pthread_mutex_unlock(&b->mu);
@@ -740,6 +820,37 @@ static uint64_t this_host(void) {
   extern int gethostuuid(unsigned char *, const struct timespec *);
   if (gethostuuid(u, &ts) == 0) return fnv(u, sizeof u) | 1;
   return 1;
+}
+
+/* Set up our segment, wake-up socket and registry slot. Any failure leaves seg NULL: UDP only. */
+static void shm_stop(sbus *b) {
+  char p[300];
+  if (b->reg && b->reg_slot >= 0) { uint64_t me = b->id; atomic_compare_exchange_strong(&b->reg->ent[b->reg_slot].id, &me, 0); }
+  if (b->seg || b->ksock >= 0) { shm_path(p, sizeof p, b->shm_dir, b->id, "seg"); unlink(p); shm_path(p, sizeof p, b->shm_dir, b->id, "k"); unlink(p); }
+  for (int i = 0; i < MAX_PEERS; i++) if (b->links[i].used) { munmap(b->links[i].seg, sizeof(shm_seg)); b->links[i].used = 0; }
+  if (b->seg) munmap(b->seg, sizeof(shm_seg));
+  if (b->reg) munmap(b->reg, sizeof(shm_reg));
+  if (b->ksock >= 0) close(b->ksock);
+  b->seg = NULL; b->reg = NULL; b->ksock = -1; b->reg_slot = -1;
+}
+#define SHM_WHY(...) do { if (getenv("SBUS_SHM_DEBUG")) { fprintf(stderr, "sbus shm off: "); fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } } while (0)
+static void shm_start(sbus *b) {
+  char path[300]; struct sockaddr_un ka; memset(&ka, 0, sizeof ka);
+  if (!shm_dir(b->shm_dir, sizeof b->shm_dir, b->cfg.port)) { SHM_WHY("directory %s unusable (%s)", b->shm_dir, strerror(errno)); return; }
+  shm_path(path, sizeof path, b->shm_dir, b->id, "k");
+  if (strlen(path) >= sizeof ka.sun_path) { SHM_WHY("socket path too long"); return; }
+  ka.sun_family = AF_UNIX; ka.sun_len = (uint8_t)sizeof ka; strcpy(ka.sun_path, path);
+  b->ksock = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (b->ksock < 0) return;
+  fcntl(b->ksock, F_SETFL, O_NONBLOCK);
+  unlink(path);
+  if (bind(b->ksock, (struct sockaddr *)&ka, sizeof ka) < 0) { SHM_WHY("bind %s: %s", path, strerror(errno)); close(b->ksock); b->ksock = -1; return; }
+  shm_path(path, sizeof path, b->shm_dir, b->id, "seg");
+  b->seg = shm_map(path, sizeof(shm_seg), 1);
+  if (b->seg) { b->seg->version = SHM_VERSION; b->seg->id = b->id; atomic_thread_fence(memory_order_seq_cst); b->seg->magic = SHM_MAGIC; }
+  b->reg = shm_reg_open(b->shm_dir);
+  if (b->seg && b->reg) b->reg_slot = shm_reg_claim(b->reg, b->shm_dir, b->id, (uint32_t)getpid(), b->host_id);
+  if (!b->seg || !b->reg || b->reg_slot < 0) { SHM_WHY("segment %d registry %d slot %d (%s)", b->seg != NULL, b->reg != NULL, b->reg_slot, strerror(errno)); shm_stop(b); }
 }
 
 sbus *sbus_open(const sbus_config *cfg) {
@@ -767,6 +878,8 @@ sbus *sbus_open(const sbus_config *cfg) {
   struct sockaddr_in ua = {0}; ua.sin_family = AF_INET; ua.sin_addr = ifa; /* INADDR_ANY unless cfg->iface is set */
   if (bind(b->usock, (struct sockaddr *)&ua, sizeof ua) < 0) { close(b->msock); close(b->usock); free(b); return NULL; }
   socklen_t sl = sizeof ua; getsockname(b->usock, (struct sockaddr *)&ua, &sl); b->uport = ntohs(ua.sin_port);
+  b->ksock = -1; b->reg_slot = -1;
+  if (!cfg->no_shm && !getenv("SBUS_NO_SHM")) shm_start(b);
   b->t_start = sbus_now_ns();
   b->own = (sbus_clock_msg){120.0, 0.0, b->t_start, 1, 4, SBUS_CLK_PLAYING, 0, (uint8_t)cfg->clock_rank, 0, ""};
   b->running = 1;
@@ -787,9 +900,17 @@ void sbus_close(sbus *b) {
   pthread_join(b->thread, NULL);
   uint8_t pl[MAX_PAYLOAD]; size_t n = enc_hello(b, 2, pl);
   for (int i = 0; i < 3; i++) send_msg(b, SBUS_BYE, 0, pl, n, NULL);
+  shm_stop(b);
   close(b->msock); close(b->usock);
   pthread_mutex_destroy(&b->mu); pthread_cond_destroy(&b->cv);
   free(b);
+}
+int sbus_shm_active(const sbus *b) { return b->seg != NULL; }
+int sbus_peer_transport(sbus *b, uint64_t sender) {
+  pthread_mutex_lock(&b->mu);
+  peer *p = find_peer(b, sender); int r = !p ? -1 : (p->via_shm && link_for(b, sender)) ? 1 : 0;
+  pthread_mutex_unlock(&b->mu);
+  return r;
 }
 uint64_t sbus_sender_id(const sbus *b) { return b->id; }
 uint64_t sbus_host_id(const sbus *b) { return b->host_id; }
