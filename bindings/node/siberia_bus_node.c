@@ -65,6 +65,18 @@ static napi_value StateGet(napi_env env, napi_callback_info info) { /* (bus, sen
 static napi_value Peers(napi_env env, napi_callback_info info) {
   ARGS(1); static char js[16384]; sbus_peers_json(handle(env, a[0]), js, sizeof js); return jstr(env, js);
 }
+static napi_value MapTable(napi_env env, napi_callback_info info) { /* (bus) -> JSON of the mapping table */
+  ARGS(1); static char js[262144]; sbus_map_json(handle(env, a[0]), js, sizeof js); return jstr(env, js);
+}
+static napi_value MapOwn(napi_env env, napi_callback_info info) { /* (bus, remoteEdits, generation) -> 0 or -1 (another owner: stay a viewer) */
+  ARGS(3); return dbl(env, sbus_map_own(handle(env, a[0]), i32(env, a[1]), (uint32_t)num(env, a[2])));
+}
+static napi_value MapRemoteEdits(napi_env env, napi_callback_info info) { ARGS(2); sbus_map_remote_edits(handle(env, a[0]), i32(env, a[1])); return NULL; }
+static napi_value MapSet(napi_env env, napi_callback_info info) { /* (bus, ownerHex|"", text) -> seq or -1; the ACK comes as an event */
+  ARGS(3); char own[32] = "", txt[1024] = ""; size_t n;
+  napi_get_value_string_utf8(env, a[1], own, sizeof own, &n); napi_get_value_string_utf8(env, a[2], txt, sizeof txt, &n);
+  return dbl(env, sbus_map_send_text(handle(env, a[0]), strtoull(own, NULL, 16), txt));
+}
 static napi_value Beat(napi_env env, napi_callback_info info) { /* (bus) -> [tempo, beat, phase, bar, beatInBar, playing] or null */
   ARGS(1); sbus_beat bt; sbus *b = handle(env, a[0]);
   if (!sbus_beat_at(b, sbus_now_ns(), &bt) || !bt.have) return NULL;
@@ -114,7 +126,7 @@ static napi_value SendColours(napi_env env, napi_callback_info info) {
 #define FN(name, f) { name, NULL, f, NULL, NULL, NULL, napi_default, NULL }
 static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor d[] = {
-    FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("beat", Beat),
+    FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("mapTable", MapTable), FN("mapOwn", MapOwn), FN("mapRemoteEdits", MapRemoteEdits), FN("mapSet", MapSet),FN("beat", Beat),
     FN("clockSet", ClockSet), FN("paramAdd", ParamAdd), FN("paramPublish", ParamPublish), FN("paramSet", ParamSet),
     FN("paramSubscribe", ParamSubscribe), FN("peerParam", PeerParam), FN("cueGo", CueGo), FN("nowNs", Now), FN("sendColours", SendColours),
     FN("statePublish", StatePublish), FN("stateSubscribe", StateSubscribe), FN("stateGet", StateGet),

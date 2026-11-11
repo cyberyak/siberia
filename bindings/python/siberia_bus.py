@@ -49,6 +49,10 @@ def _lib():
     lib.sbus_state_subscribe.argtypes = [C.c_void_p, C.c_char_p]
     lib.sbus_state_get.argtypes = [C.c_void_p, C.c_uint64, C.c_char_p, C.c_char_p, C.c_size_t, C.c_void_p]
     lib.sbus_peers_json.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t]
+    lib.sbus_map_json.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t]
+    lib.sbus_map_own.argtypes = [C.c_void_p, C.c_int, C.c_uint32]
+    lib.sbus_map_remote_edits.argtypes = [C.c_void_p, C.c_int]
+    lib.sbus_map_send_text.argtypes = [C.c_void_p, C.c_uint64, C.c_char_p]
     lib.sbus_beat_at.argtypes = [C.c_void_p, C.c_uint64, C.POINTER(_Beat)]
     lib.sbus_clock_set.argtypes = [C.c_void_p, C.c_double, C.c_double, C.c_int, C.c_int, C.c_int, C.c_char_p]
     lib.sbus_param_add.argtypes = [C.c_void_p, C.c_char_p, C.c_char_p, C.c_char_p, C.c_char_p, C.c_int, C.c_int,
@@ -121,6 +125,25 @@ class Bus:
         for p in peers:
             p["sender_id"] = int(p["sender"], 16)  # JSON carries ids as hex strings
         return peers
+
+    def map_table(self):
+        """The mapping table as a dict: owner, generation, owner_away, mappings (owner or viewer view)."""
+        out = C.create_string_buffer(262144)
+        self._l.sbus_map_json(self._b, out, len(out))
+        return json.loads(out.value.decode())
+
+    def map_own(self, remote_edits=True, generation=0):
+        """Become the mapping owner (the console). Returns False if another owner is on the bus (stay a viewer)."""
+        return self._l.sbus_map_own(self._b, int(remote_edits), generation) == 0
+
+    def map_remote_edits(self, on):
+        self._l.sbus_map_remote_edits(self._b, int(on))
+
+    def map_set(self, text, owner=0):
+        """Acknowledged MAP_SET to the owner, e.g. 'op=add src=param|show|a|x dst=param|vrs|b|y gain=1'.
+        Returns the seq (the ACK arrives as an ACK event), or None."""
+        seq = self._l.sbus_map_send_text(self._b, owner, text.encode())
+        return None if seq < 0 else seq
 
     def beat(self, local_ns=None):
         bt = _Beat()
