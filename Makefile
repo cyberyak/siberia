@@ -72,6 +72,15 @@ build/cv: tools/cv.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/cv.c build/libsiberia.a $(FRAMEWORKS) -o $@
 build/audio: tools/audio.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/audio.c build/libsiberia.a $(FRAMEWORKS) -framework AudioToolbox -framework CoreAudio -lm -o $@
+build/audio-bench: tools/audio_bench.c build/libsiberia.a
+	$(CC) $(CFLAGS) tools/audio_bench.c build/libsiberia.a $(FRAMEWORKS) -framework AudioToolbox -framework CoreAudio -o $@
+# The audio latency table (about 3 minutes) and, separately, the 10 minute soak. Neither is in make test.
+bench-audio: build/audio-bench
+	build/audio-bench run --secs 60
+	build/audio-bench matrix --secs 10
+soak-audio: build/audio-bench
+	build/audio-bench soak
+.PHONY: bench-audio soak-audio
 build/cv-osc: tools/cv_osc.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/cv_osc.c build/libsiberia.a $(FRAMEWORKS) -o $@
 # The binding, under plain Node. It uses the Electron test's Node and build.
