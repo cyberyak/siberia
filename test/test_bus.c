@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <sys/select.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
 #include "siberia_bus.h"
 
 static int fails;
@@ -42,7 +43,16 @@ static void child(int fd, uint16_t port, double secs) {
   _exit(0);
 }
 
+static void test_lan_filter(void) {
+  struct { const char *ip; int ok; } c[] = {{"127.0.0.1",1},{"10.1.2.3",1},{"172.16.0.1",1},{"172.31.255.1",1},{"172.32.0.1",0},{"172.15.0.1",0},
+    {"192.168.5.5",1},{"192.169.0.1",0},{"169.254.1.1",1},{"169.255.0.1",0},{"8.8.8.8",0},{"11.0.0.1",0},{"203.0.113.9",0}};
+  for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+    struct in_addr a; inet_pton(AF_INET, c[i].ip, &a);
+    CHECK(sbus_addr_is_lan(a.s_addr) == c[i].ok, "LAN filter %s expected %d", c[i].ip, c[i].ok);
+  }
+}
 int main(int argc, char **argv) {
+  test_lan_filter();
   double secs = argc > 1 ? atof(argv[1]) : 20;
   uint16_t port = (uint16_t)(47900 + getpid() % 90);
   int p[2]; if (pipe(p)) return 2;

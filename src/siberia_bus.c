@@ -390,7 +390,12 @@ static int dedupe(peer *p, uint32_t seq) {
 static void remember(peer *p, uint32_t seq, int status) {
   p->dd_seq[p->dd_pos] = seq; p->dd_status[p->dd_pos] = (uint8_t)status; p->dd_pos = (p->dd_pos + 1) % 64; if (p->dd_n < 64) p->dd_n++;
 }
+int sbus_addr_is_lan(uint32_t a) { /* a: network byte order; spec Security: loopback and private ranges only */
+  uint32_t h = ntohl(a);
+  return (h >> 24) == 127 || (h >> 24) == 10 || (h >> 20) == 0xAC1 || (h >> 16) == 0xC0A8 || (h >> 16) == 0xA9FE;
+}
 static void unicast_to(sbus *b, peer *p, int type, const uint8_t *payload, size_t len) {
+  if (p->uport && !sbus_addr_is_lan(p->addr.sin_addr.s_addr)) return; /* never send outside the LAN */
   struct sockaddr_in to = p->addr; to.sin_port = htons(p->uport);
   if (!p->uport) { send_msg(b, type, 0, payload, len, NULL); return; }
   send_msg(b, type, 0, payload, len, &to);
@@ -587,6 +592,7 @@ static void handle_ack(sbus *b, peer *p, R *r, uint64_t now) {
 
 static void handle(sbus *b, const uint8_t *buf, size_t n, const struct sockaddr_in *src) {
   uint64_t now = sbus_now_ns();
+  if (!sbus_addr_is_lan(src->sin_addr.s_addr)) return; /* spec Security: drop non-private sources */
   if (n < SBUS_HEADER || memcmp(buf, "SBUS", 4)) return;
   R h = {buf, n, 4, 0};
   unsigned major = r_u8(&h); r_u8(&h); unsigned type = r_u16(&h), flags = r_u16(&h), len = r_u16(&h);
@@ -711,7 +717,7 @@ sbus *sbus_open(const sbus_config *cfg) {
   setsockopt(b->msock, IPPROTO_IP, IP_MULTICAST_LOOP, &one, sizeof one);
   setsockopt(b->msock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
   if (cfg->iface) setsockopt(b->msock, IPPROTO_IP, IP_MULTICAST_IF, &ifa, sizeof ifa);
-  struct sockaddr_in ua = {0}; ua.sin_family = AF_INET; ua.sin_addr.s_addr = htonl(INADDR_ANY);
+  struct sockaddr_in ua = {0}; ua.sin_family = AF_INET; ua.sin_addr = ifa; /* INADDR_ANY unless cfg->iface is set */
   if (bind(b->usock, (struct sockaddr *)&ua, sizeof ua) < 0) { close(b->msock); close(b->usock); free(b); return NULL; }
   socklen_t sl = sizeof ua; getsockname(b->usock, (struct sockaddr *)&ua, &sl); b->uport = ntohs(ua.sin_port);
   b->t_start = sbus_now_ns();
