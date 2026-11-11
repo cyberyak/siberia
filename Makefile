@@ -119,3 +119,13 @@ NODE_INCLUDE ?= $(shell dirname $$(dirname $$(command -v node)))/include/node
 build/siberia_bus_node.node: bindings/node/siberia_bus_node.c build/libsiberia_bus.a
 	$(CC) -std=c11 -O2 -Wall -Wextra -Iinclude -I$(NODE_INCLUDE) -DNODE_GYP_MODULE_NAME=siberia_bus_node -bundle -undefined dynamic_lookup bindings/node/siberia_bus_node.c build/libsiberia_bus.a -o $@
 .PHONY: test-bus test-bus-node test-bus-shm
+# OSC and MIDI bridges (docs/bridge.md): logic library, test, tool.
+build/siberia_bridge.o: src/siberia_bridge.c include/siberia_bridge.h include/siberia_bus.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/test_bridge: test/test_bridge.c build/siberia_bridge.o build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_bridge.c build/siberia_bridge.o build/libsiberia_bus.a -o $@
+build/bus-bridge: tools/bus_bridge.c build/siberia_bridge.o build/libsiberia_bus.a
+	$(CC) $(CFLAGS) -Wno-deprecated-declarations tools/bus_bridge.c build/siberia_bridge.o build/libsiberia_bus.a -framework CoreMIDI -framework CoreFoundation -o $@
+test-bridge: build/test_bridge build/bus-bridge
+	build/test_bridge
+.PHONY: test-bridge
