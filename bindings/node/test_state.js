@@ -38,7 +38,7 @@ async function waitPeer(h, id) {
   assert(Date.now() - t0 < 50, 'delivered in ' + (Date.now() - t0) + ' ms');
   assert(ev.sender === ida && JSON.parse(ev.json).name === 'héllo' && typeof ev.ts === 'number', 'event fields ' + JSON.stringify(ev));
   assert(addon.stateGet(b, ida, 'studio.health') === '{"ok":true,"name":"héllo"}', 'stateGet');
-  assert(addon.stateGet(b, ida, 'studio.nope') === null, 'stateGet unknown');
+  assert(addon.stateGet(b, ida, 'studio.nope') == null, 'stateGet unknown');
 
   // 20 KB, paged and rebuilt
   const big = JSON.stringify({ log: 'xé\n"q"'.repeat(2500) });

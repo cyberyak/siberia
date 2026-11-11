@@ -75,8 +75,9 @@ Every "fits in one message" count in this spec gives both figures. A sender alwa
 | `0x0502` | `LEVELS` | State | Per audio block or frame |
 | `0x0503` | `ONSET` | Event | Sent twice, unacked |
 | `0x0504` | `DECK` | State | On change and 4 Hz |
+| `0x0601` | `STATE` | State | On change, to a peer that joins, every 3 s, on `QUERY` |
 
-The high byte is the family: `01` session, `02` clock, `03` parameters, `04` cues, `05` feeds. `0xF000` and above are for experiments and are never sent by released builds.
+The high byte is the family: `01` session, `02` clock, `03` parameters, `04` cues, `05` feeds, `06` named state. `0xF000` and above are for experiments and are never sent by released builds.
 
 ## JSON debug form
 
@@ -400,6 +401,31 @@ One record per player, sent by a DJ bridge.
 
 The tempo master's deck is also what the bridge publishes as `CLOCK`; `DECK` adds the per-player detail for apps that show it or follow a deck that isn't master.
 
+## Named state
+
+### STATE `0x0601`
+
+A small JSON document under a topic, for what is not a float, a cue or a colour: health reports, night logs, port maps. Each sender **retains** the latest value of each of its topics (up to 32) and receivers keep the latest value per `(sender, topic)`. A new `rev` replaces the old value.
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | str | `topic` | 1–63 chars of `A–Z a–z 0–9 . _ -`, dot-separated (`studio.health`), no empty segment |
+| … | 4 | `rev` | `u32`, rises with every publish by this sender; wrap-aware compare |
+| … | 8 | `pub_ns` | `u64`, publish time on the sender's clock |
+| … | 4 | `total` | `u32`, JSON length in bytes over all pages, 1–65536 |
+| … | 1 | `page` | 0-based |
+| … | 1 | `pages` | |
+| … | 2 | `chunk_len` | |
+| … | n | `chunk` | |
+
+**Paging.** The payload is cut into pages of exactly 1000 bytes (the last one is the rest), so a message is always under the 1200-byte limit. Anything over 1000 bytes is paged; 8 KB is 9 pages, the cap is 64 KB (66 pages). A receiver never trusts the page count: `pages` must equal `ceil(total / 1000)`, `page < pages`, `chunk_len` must equal the size that page must have and be what is left of the message, and all pages of one `rev` must repeat the same `total` and `pages`. Anything else is dropped whole. A new `rev` discards a half-built older one; a `rev` that is not newer than the stored value is ignored (duplicate or late). This paging (`rev`, `total`, `page`, `pages`, fixed chunk) is the one `PORTS` and `MAP` should reuse.
+
+**Validation.** The assembled payload must be strict UTF-8 (no overlong forms, no surrogates, nothing above U+10FFFF) and contain no NUL byte, else it is dropped. It is not parsed as JSON by the library; the application does that and treats a parse error as no value. A receiver keeps at most 16 topics per sender and 128 in all (the least recently updated goes first), and forgets a sender's values when it leaves.
+
+**Retain and re-send.** A sender sends all pages when it publishes. It sends every retained topic, unicast, 250 ms after it first hears a peer (so a peer that joins, or comes back after being dropped, has everything well inside 1 s), to anyone who sends `QUERY` for `STATE`, and to everyone every 3 s, which also repairs a lost page. Receivers deduplicate by `rev`.
+
+**Delivery in the reference library.** `sbus_state_subscribe(prefix)` selects topics by prefix (`""` is all); matching values already cached are delivered at once. `sbus_poll` then returns an event with the sender, topic, JSON, revision and publish time; `sbus_state_get` reads the cached latest value without subscribing. In JSON debug form the event is `{"type":"state","sender":"…","topic":"…","json":"…","ts":…,"rev":…}`, where `json` is the payload as a string.
+
 ### Deck model and suite clock
 
 Every DJ bridge (Pro DJ Link, StageLinQ, OS2L, MIDI clock, Link, audio detection) publishes the same `DECK` record, so apps never care which brand a deck is. `include/siberia_deck.h` (`src/siberia_deck.c`) is the reference logic; a bridge feeds it decks and clock sources with timestamps from one monotonic clock and publishes what `sbd_tick` returns as `CLOCK`. A deck's beat at time `t` is `beat + (t - anchor_ns) × track_bpm × pitch / 60`. Cue (`cue_ms`) and phrase (`phrase_beats` left) are optional, 0 when unknown.
@@ -462,6 +488,7 @@ The bytes in slots and rings are the same messages as on UDP, so a bridge forwar
 |---|---|---|---|
 | Latest wins | `CLOCK`, `PRESENCE`, `CAPABILITIES`, `PARAM_VALUES`, `COLOURS`, `LEVELS`, `DECK` | Receiver keeps the newest `seq` per (sender, type, feed or key) and drops anything older | Ignored: the next one replaces it. `CLOCK` is re-anchored, so a gap costs nothing |
 | Paged state | `PARAM_DESCRIBE` | By `generation` and `page` | Missing pages after 500 ms: `QUERY` |
+| Retained state | `STATE` | By `rev` per (sender, topic) | Re-sent on join, on `QUERY`, and every 3 s |
 | Lease | `PARAM_SUBSCRIBE` | Newest wins | Renewed every 2 s, lapses at 5 s, so two losses in a row are fine |
 | Newest-wins events | `PARAM_SET` (continuous) | Newest `seq` per (sender, key) wins | Ignored: the user's next move resends |
 | Acknowledged events | `CUE_GO`, `SCENE_GO`, `PARAM_SET` (discrete) | Applied in arrival order; timing comes from `at_beat`/`at_ns`, not order | Resent until `ACK`, deduplicated by `(sender, seq)` |
