@@ -80,12 +80,22 @@ static napi_value CueGo(napi_env env, napi_callback_info info) { /* (bus, target
 }
 static napi_value Now(napi_env env, napi_callback_info info) { (void)info; return dbl(env, (double)sbus_now_ns()); }
 
+/* (bus, feed, layout, w, h, format, frameNs, buffer) -> seq or <0. frameNs 0 = now. buffer: Buffer/Uint8Array of w*h entries
+ * (format 0: 4 bytes each, 1: 8 bytes each). Peers receive it only with the FEED_SUBSCRIBER role (128) on their side. */
+static napi_value SendColours(napi_env env, napi_callback_info info) {
+  ARGS(8); char feed[64] = ""; str(env, a[1], feed, 64);
+  napi_typedarray_type ty; size_t len = 0, off = 0; void *data = NULL; napi_value ab;
+  if (napi_get_typedarray_info(env, a[7], &ty, &len, &data, &ab, &off) != napi_ok || ty != napi_uint8_array) return dbl(env, -1);
+  uint64_t fns = (uint64_t)num(env, a[6]); if (!fns) fns = sbus_now_ns();
+  return dbl(env, sbus_send_colours(handle(env, a[0]), feed, i32(env, a[2]), i32(env, a[3]), i32(env, a[4]), i32(env, a[5]), fns, (const uint8_t *)data, len));
+}
+
 #define FN(name, f) { name, NULL, f, NULL, NULL, NULL, napi_default, NULL }
 static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor d[] = {
     FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("beat", Beat),
     FN("clockSet", ClockSet), FN("paramAdd", ParamAdd), FN("paramPublish", ParamPublish), FN("paramSet", ParamSet),
-    FN("paramSubscribe", ParamSubscribe), FN("peerParam", PeerParam), FN("cueGo", CueGo), FN("nowNs", Now),
+    FN("paramSubscribe", ParamSubscribe), FN("peerParam", PeerParam), FN("cueGo", CueGo), FN("nowNs", Now), FN("sendColours", SendColours),
   };
   napi_define_properties(env, exports, sizeof d / sizeof d[0], d);
   return exports;
