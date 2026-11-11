@@ -106,6 +106,8 @@ typedef struct {
 } sbus_event;
 
 uint64_t sbus_now_ns(void);
+int sbus_addr_is_lan(uint32_t addr_net_order); /* 1 for loopback, 10/8, 172.16/12, 192.168/16, 169.254/16 */
+/* Bus key (HKDF/HMAC, AUTH flag): not in draft 1. Messages with AUTH are dropped. */
 sbus *sbus_open(const sbus_config *cfg);   /* NULL on failure (socket errors) */
 void sbus_close(sbus *b);                  /* sends BYE */
 uint64_t sbus_sender_id(const sbus *b);
