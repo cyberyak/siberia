@@ -23,7 +23,7 @@
 #define CHANNELS 2
 
 typedef struct {
-  uint64_t read, skipped, late, torn, median_ns, p99_ns, max_ns, first_gap;
+  uint64_t read, skipped, late, torn, median_ns, p99_ns, max_ns, max_at_ms;
 } result;
 
 static int cmp_u64(const void *a, const void *b) {
@@ -43,6 +43,7 @@ static void reader_main(const char *name, uint32_t frames, int fd) {
   uint64_t *lat = malloc(cap * sizeof *lat);
   float *buf = malloc((size_t)frames * CHANNELS * sizeof(float));
   siberia_audio_block b;
+  uint64_t t_first = 0, worst = 0;
   for (;;) {
     int got = siberia_audio_read(r, buf, frames, &b);
     if (got == SIBERIA_CLOSED) break;
@@ -51,7 +52,10 @@ static void reader_main(const char *name, uint32_t frames, int fd) {
     for (uint32_t i = 0; i < frames * CHANNELS; i++)
       if (buf[i] != (float)b.sequence) { res.torn++; break; }
     if (n == cap) lat = realloc(lat, (cap *= 2) * sizeof *lat);
-    lat[n++] = now > b.time_ns ? now - b.time_ns : 0;
+    if (!t_first) t_first = now;
+    uint64_t l = now > b.time_ns ? now - b.time_ns : 0;
+    if (l > worst) { worst = l; res.max_at_ms = (now - t_first) / 1000000; }
+    lat[n++] = l;
   }
   siberia_audio_counts c;
   siberia_audio_stats(r, &c);
@@ -171,26 +175,26 @@ static int run_once(uint32_t frames, int readers, double secs, int use_timer, in
   return status;
 }
 
-typedef struct { double median_ms, p99_ms, max_ms; uint64_t skipped, late, torn, read; } summary;
+typedef struct { double median_ms, p99_ms, max_ms; uint64_t skipped, late, torn, read, max_at_ms; } summary;
 
 static summary summarize(const result *r, int n) {
   summary s = { 0 };
   for (int i = 0; i < n; i++) {
     if (r[i].median_ns / 1e6 > s.median_ms) s.median_ms = r[i].median_ns / 1e6;
     if (r[i].p99_ns / 1e6 > s.p99_ms) s.p99_ms = r[i].p99_ns / 1e6;
-    if (r[i].max_ns / 1e6 > s.max_ms) s.max_ms = r[i].max_ns / 1e6;
+    if (r[i].max_ns / 1e6 > s.max_ms) { s.max_ms = r[i].max_ns / 1e6; s.max_at_ms = r[i].max_at_ms; }
     s.skipped += r[i].skipped; s.late += r[i].late; s.torn += r[i].torn; s.read += r[i].read;
   }
   return s;
 }
 
 static void header(void) {
-  puts("block  readers  ms/block  median ms  p99 ms  worst ms  skipped  late  torn  blocks read (all readers)");
+  puts("block  readers  ms/block  median ms  p99 ms  worst ms  skipped  late  torn  blocks read  worst at (ms into read)");
 }
 
 static void row(uint32_t frames, int readers, const summary *s, UInt32 dev) {
-  printf("%5u  %7d  %8.2f  %9.3f  %6.3f  %8.3f  %7llu  %4llu  %4llu  %llu%s\n", frames, readers, frames * 1000.0 / RATE, s->median_ms, s->p99_ms, s->max_ms,
-         (unsigned long long)s->skipped, (unsigned long long)s->late, (unsigned long long)s->torn, (unsigned long long)s->read, dev && dev != frames ? "  (device buffer differs)" : "");
+  printf("%5u  %7d  %8.2f  %9.3f  %6.3f  %8.3f  %7llu  %4llu  %4llu  %llu  %llu%s\n", frames, readers, frames * 1000.0 / RATE, s->median_ms, s->p99_ms, s->max_ms,
+         (unsigned long long)s->skipped, (unsigned long long)s->late, (unsigned long long)s->torn, (unsigned long long)s->read, (unsigned long long)s->max_at_ms, dev && dev != frames ? "  (device buffer differs)" : "");
   fflush(stdout);
 }
 
