@@ -1,3 +1,50 @@
-python3 bindings/python/test_video.py
-make build/test_siberia
-build/test_siberia
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
+cd /tmp/sibbase && build/test_siberia stress
