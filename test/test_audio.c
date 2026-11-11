@@ -465,6 +465,23 @@ static void test_hostile_header(void) {
     siberia_audio_destroy(p);
   }
 }
+
+// SIB-33: a slots_offset rewritten after connect must not move the reader's slot addresses.
+static void test_slots_offset_rewrite(void) {
+  siberia_audio_publisher *p; siberia_audio_reader *r = NULL; siberia_audio_format f = format();
+  float b[FRAMES * CHANNELS], out[FRAMES * CHANNELS]; siberia_audio_block info;
+  char *name = unique();
+  EQ(siberia_audio_create(name, &f, &p), SIBERIA_OK);
+  EQ(siberia_audio_connect(name, &r), SIBERIA_OK);
+  siberia_audio_test_header(p, "slots_offset", 0x40000000u);
+  fill(b, 0);
+  EQ(siberia_audio_write(p, b, FRAMES, siberia_now_ns()), SIBERIA_OK);
+  int got = SIBERIA_NO_NEW_FRAME; for (int i = 0; i < 200 && got != SIBERIA_OK; i++) { wait_ms(5); got = siberia_audio_read(r, out, FRAMES, &info); }
+  EQ(got, SIBERIA_OK);
+  CHECK(!memcmp(b, out, sizeof b));
+  siberia_audio_close(r);
+  siberia_audio_destroy(p);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -473,7 +490,7 @@ int main(int argc, char **argv) {
   if (argc >= 5 && !strcmp(argv[1], "child")) return child(argv[2], argv[3], argv[4]);
   const char *mode = argc > 1 ? argv[1] : "all";
 #ifdef SIBERIA_AUDIO_TEST_YIELD
-  if (!strcmp(mode, "header")) { test_hostile_header(); printf("%d checks, %d failures\n", checks, failures); return failures != 0; }
+  if (!strcmp(mode, "header")) { test_hostile_header(); test_slots_offset_rewrite(); printf("%d checks, %d failures\n", checks, failures); return failures != 0; }
 #endif
   if (!strcmp(mode, "stress")) { int bad = run_stress(0); printf("%d checks, %d failures\n", checks, failures); return bad; }
   if (!strcmp(mode, "expect-tears")) return run_stress(1);
