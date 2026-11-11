@@ -546,7 +546,7 @@ Entry:
 | 4 | `smooth_ms` | `u32` |
 | ... | `src`, `dst` | Identities, below |
 
-Identity: `kind` `u8` (0 parameter, 1 CV, 2 feed or stream, 3 cue), then strings `project` (at most 63), `tag` (at most 63) and `key` (stream name for feeds, at most 47).
+Identity: `kind` `u8` (0 parameter, 1 CV, 2 feed or stream, 3 cue, 4 channel, see "Matrix rows"), then strings `project` (at most 63), `tag` (at most 63) and `key` (stream name for feeds, at most 47).
 
 An entry is at most 378 bytes (24 + 2 x (1 + 64 + 64 + 48)), so every entry fits a page. Pages are filled greedily up to the payload limit (1168 bytes, or 1152 with a bus key). A viewer keeps a generation only once it has every page; a page from a newer generation discards a half-collected one, and a page from an older one is ignored. The owner sends all pages when the table changes, on `QUERY`, and once a second while it runs (a page a second is enough to repair loss), spaced so they do not burst. At most 255 pages and 512 mappings.
 
@@ -566,6 +566,18 @@ An entry is at most 378 bytes (24 + 2 x (1 + 64 + 64 + 48)), so every entry fits
 | 36 | ... | `src`, `dst` | Identities, always sent, so a stale `id` or `generation` still lands by identity |
 
 Always `ACK_REQ`, retried like cues. The owner answers with `ACK`: 1 done (the next `MAP_DESCRIBE` carries the change, with a new generation), 2 unknown mapping (change, remove or enable of something that is not there), 3 refused (the user turned off remote edits in the console, or the table is full), 5 malformed. A resend of an applied set gets the same status and changes nothing. A viewer sends `MAP_SET` unicast to the owner, which acks within 20 ms on the same Mac and sends the new `MAP_DESCRIBE` at once.
+
+### Matrix rows
+
+Studio's routing matrix (N inputs to M outputs) rides the same table: a **matrix row** is a mapping whose `src` and `dst` both have kind 4 (`channel`). `project` and `tag` name the matrix (the same project and tag Studio uses for its state), `key` names the channel (an input as `src`, an output as `dst`, 1 to 47 bytes), and `gain` is the crosspoint level, 0 to 16 (1 is unity, 0 is off, which the owner may also publish as a removed row). `centre`, `range`, `smooth_ms` (the crossfade time) and `when_lost` keep their meaning. Viewers draw a dot for every live, enabled row; they edit one with `MAP_SET` like any other. The 512-row limit and paging are shared with plain mappings. An app that does not know kind 4 keeps the row and shows it as an unknown kind.
+
+### Validation
+
+The owner validates every `MAP_SET` before it changes anything, and answers 5 (malformed) for: a `src` or `dst` kind above 4; a string that is not UTF-8 (overlong forms, surrogates and code points above U+10FFFF included); a string over its limit or a message that ends early; a `gain`, `centre` or `range` that is NaN or infinite; a matrix row with only one channel end, an empty channel `key`, or a `gain` outside 0 to 16; an `op` above 3. A refused or malformed set changes nothing and does not bump the generation. Only add and change are checked for content: a remove or enable names a row and carries no new data.
+
+### Owner side in the bindings
+
+The owner's own edits use the same text form as `MAP_SET` and return the status the ACK would carry: `mapApply(bus, text)` in Node (`{status, id}`), `Bus.map_apply(text)` in Python (`(status, id)`), `sbus_map_apply_text` in C. Status -1 means this app is not the owner. A `MAP_SET` from a peer is applied and acked by the library itself (no code needed in the console); the owner's `poll` also yields a `MAP_SET` event with `op`, `id` and `status` so the console can react, and the peer reads the `ACK` event (`acked_seq`, `status`). In text, `channel` is a kind: `op=add gain=0.5 src=channel|studio|main|in1 dst=channel|studio|main|out2`.
 
 ### Owner restart
 

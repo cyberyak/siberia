@@ -106,7 +106,7 @@ int main(void) {
     seq = sbus_map_send_text(viewer, 0, "op=change gain=0.25 src=channel|studio|main|in1 dst=channel|studio|main|out2"); t0 = sbus_now_ns(); ok = no = 0;
     while (ms_since(t0) < 500) { if (sbus_cue_state(viewer, (uint32_t)seq, &ex, &ok, &no) == 1) break; usleep(200); }
     CHECK(ok == 1, "matrix level change acked");
-    const sbm_mapping *mine = NULL; sbm_mapping mm; for (int i = 0; i < 204; i++) if (!sbus_map_get(owner, i, &mm) && mm.id == rid) mine = &mm;
+    const sbm_mapping *mine = NULL; sbm_mapping mm; for (int i = 0; i < 204; i++) if (!sbus_map_get(owner, i, &mm) && mm.id == rid) { mine = &mm; break; }
     CHECK(mine && mine->gain == 0.25f, "owner applied the level");
     // malformed edits are nacked: level out of range, a half matrix row, bad UTF-8, NaN
     const char *bad[] = {
