@@ -15,7 +15,7 @@ extern char **environ;
 static const char *self;
 static int failures, checks;
 #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("  FAILED %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
-#define EQ(a, b) do { long long x = (a), y = (b); checks++; if (x != y) { failures++; printf("  FAILED %s:%d: %s is %lld, expected %lld\n", __FILE__, __LINE__, #a, x, y); } } while (0)
+#define EQ(a, b) do { long long eq_a = (a), eq_b = (b); checks++; if (eq_a != eq_b) { failures++; printf("  FAILED %s:%d: %s is %lld, expected %lld\n", __FILE__, __LINE__, #a, eq_a, eq_b); } } while (0)
 
 enum { CHANNELS = 2, FRAMES = 128, BLOCKS = 64 };
 
@@ -131,7 +131,7 @@ static void test_arguments(void) {
   float out[FRAMES * CHANNELS]; siberia_audio_block info;
   EQ(siberia_audio_read(r, out, 10, &info), SIBERIA_ERR_ARGUMENT); // too small a buffer
   EQ(siberia_audio_read(r, out, FRAMES, &info), SIBERIA_NO_NEW_FRAME);
-  siberia_stream_info list[16]; int n = siberia_audio_list(list, 16), seen = 0;
+  siberia_audio_stream_info list[16]; int n = siberia_audio_list(list, 16), seen = 0;
   for (int i = 0; i < n; i++) seen += !strcmp(list[i].name, name);
   EQ(seen, 1);
   siberia_audio_close(r); siberia_audio_destroy(p);
@@ -404,6 +404,50 @@ static int run_stress(int expect_tears) {
   return failures != 0;
 }
 
+// Identity: project, tag, ready and layout, in the list without connecting and in the header.
+static siberia_audio_stream_info *find(siberia_audio_stream_info *l, int n, const char *name) { for (int i = 0; i < n; i++) if (!strcmp(l[i].name, name)) return &l[i]; return NULL; }
+static void test_identity(void) {
+  char a[64], b[64], tag[SIBERIA_AUDIO_LABEL_MAX + 1];
+  snprintf(a, sizeof a, "audio id A %d", getpid()); snprintf(b, sizeof b, "audio id B %d", getpid());
+  siberia_audio_publisher *pa, *pb; siberia_audio_format f = format(); f.channels = 4;
+  EQ(siberia_audio_create(a, &f, &pa), SIBERIA_OK);
+  EQ(siberia_audio_create(b, NULL, &pb), SIBERIA_OK);
+  siberia_audio_stream_info l[16], *x; int n = siberia_audio_list(l, 16);
+  x = find(l, n, a);
+  CHECK(x != NULL);
+  if (x) { CHECK(!strcmp(x->project, a)); CHECK(!x->tag[0]); CHECK(!x->ready); EQ(x->pid, getpid()); EQ(x->channels, 4); EQ(x->sample_rate, 48000); EQ(x->frames_per_block, FRAMES); EQ(x->readers, 0); CHECK(!strcmp(x->layout, "quad")); }
+  x = find(l, n, b);
+  if (x) { EQ(x->channels, 2); CHECK(!strcmp(x->layout, "stereo")); }
+  // Two streams of one project: the second is tagged 2.
+  EQ(siberia_audio_project(pa, "Night set", NULL, tag), SIBERIA_OK); CHECK(!tag[0]);
+  EQ(siberia_audio_project(pb, "Night set", NULL, tag), SIBERIA_OK); CHECK(!strcmp(tag, "2"));
+  n = siberia_audio_list(l, 16); x = find(l, n, b);
+  if (x) { CHECK(!strcmp(x->project, "Night set")); CHECK(!strcmp(x->tag, "2")); CHECK(!x->ready); }
+  siberia_audio_ready(pb);
+  n = siberia_audio_list(l, 16); x = find(l, n, b);
+  if (x) CHECK(x->ready);
+  x = find(l, n, a);
+  if (x) CHECK(!x->ready); // cleared by project(), and a has not said ready yet
+  EQ(siberia_audio_project(pb, "Night set", "left", tag), SIBERIA_OK); CHECK(!strcmp(tag, "left"));
+  EQ(siberia_audio_project(pb, "Night set", NULL, tag), SIBERIA_OK); CHECK(!strcmp(tag, "2")); // its own entry does not count
+  EQ(siberia_audio_project(pa, "", NULL, NULL), SIBERIA_ERR_ARGUMENT);
+  EQ(siberia_audio_layout(pa, "Kick,Snare,Hat,Room"), SIBERIA_OK);
+  // A reader sees the same through the header, and counts in the list.
+  siberia_audio_reader *r; EQ(siberia_audio_connect(a, &r), SIBERIA_OK);
+  siberia_audio_stream_info s; EQ(siberia_audio_reader_stream(r, &s), SIBERIA_OK);
+  CHECK(!strcmp(s.project, "Night set")); CHECK(!strcmp(s.layout, "Kick,Snare,Hat,Room")); EQ(s.readers, 1); EQ(s.pid, getpid()); EQ(s.channels, 4);
+  wait_ms(50);
+  n = siberia_audio_list(l, 16); x = find(l, n, a);
+  if (x) { EQ(x->readers, 1); CHECK(!strcmp(x->layout, "Kick,Snare,Hat,Room")); }
+  siberia_audio_close(r);
+  wait_ms(50);
+  n = siberia_audio_list(l, 16); x = find(l, n, a);
+  if (x) EQ(x->readers, 0);
+  siberia_audio_destroy(pa); siberia_audio_destroy(pb);
+  n = siberia_audio_list(l, 16);
+  CHECK(!find(l, n, a) && !find(l, n, b));
+}
+
 int main(int argc, char **argv) {
   self = argv[0];
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -414,7 +458,7 @@ int main(int argc, char **argv) {
   struct { const char *name; void (*fn)(void); } tests[] = {
     { "arguments", test_arguments }, { "cursor and drops", test_cursor }, { "3 s continuity", test_continuity },
     { "publisher crash", test_publisher_crash }, { "graceful close", test_graceful_close }, { "no system calls", test_no_system_calls },
-    { "many readers", test_many_readers }, { "reader crash", test_reader_crash }, { "sleeping reader", test_sleeper }, { "late blocks", test_late },
+    { "many readers", test_many_readers }, { "reader crash", test_reader_crash }, { "sleeping reader", test_sleeper }, { "late blocks", test_late }, { "identity", test_identity },
     { "publisher crash under load", test_flood_crash },
   };
   for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) { int before = failures; tests[i].fn(); printf("%s %s\n", failures == before ? "ok  " : "FAIL", tests[i].name); }

@@ -1,7 +1,7 @@
 CC = clang
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -Iinclude
 FRAMEWORKS = -framework CoreFoundation -framework IOSurface
-all: build/libsiberia.a build/test_siberia build/test_cv build/test_audio build/test_deck build/test_stagelinq build/stagelinq build/bench build/pattern build/cv build/cv-osc
+all: build/libsiberia.a build/test_siberia build/test_cv build/test_audio build/test_deck build/test_stagelinq build/stagelinq build/bench build/pattern build/cv build/audio build/cv-osc
 build:
 	mkdir -p build
 build/siberia.o: src/siberia.c include/siberia.h src/internal.h | build
@@ -70,6 +70,8 @@ build/pattern: tools/pattern.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/pattern.c build/libsiberia.a $(FRAMEWORKS) -o $@
 build/cv: tools/cv.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/cv.c build/libsiberia.a $(FRAMEWORKS) -o $@
+build/audio: tools/audio.c build/libsiberia.a
+	$(CC) $(CFLAGS) tools/audio.c build/libsiberia.a $(FRAMEWORKS) -framework AudioToolbox -framework CoreAudio -lm -o $@
 build/cv-osc: tools/cv_osc.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/cv_osc.c build/libsiberia.a $(FRAMEWORKS) -o $@
 # The binding, under plain Node. It uses the Electron test's Node and build.

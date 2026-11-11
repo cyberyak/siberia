@@ -24,6 +24,8 @@ extern "C" {
 #define SIBERIA_AUDIO_BLOCKS_MIN 16
 #define SIBERIA_AUDIO_BLOCKS_MAX 1024
 #define SIBERIA_AUDIO_BLOCKS_DEFAULT 64
+#define SIBERIA_AUDIO_LABEL_MAX 47  /* project and tag text */
+#define SIBERIA_AUDIO_LAYOUT_MAX 95 /* layout text */
 #define SIBERIA_AUDIO_READERS_MAX SIBERIA_MAX_SUBSCRIBERS /* readers per stream; the next gets SIBERIA_ERR_FULL */
 
 /* Fixed when the stream is created. A zero field takes its default. */
@@ -69,6 +71,20 @@ typedef struct {
   siberia_audio_reader_counts reader[SIBERIA_AUDIO_READERS_MAX];
 } siberia_audio_publisher_counts;
 
+/* Who a stream belongs to and what it carries, the same fields as a CV bank plus the format.
+ * siberia_audio_list fills everything except blocks_written and late_blocks (0 there). */
+typedef struct {
+  char name[SIBERIA_NAME_MAX + 1];
+  char project[SIBERIA_AUDIO_LABEL_MAX + 1];  /* such as "Night set"; the stream's own name until set */
+  char tag[SIBERIA_AUDIO_LABEL_MAX + 1];      /* empty unless the project is open in several streams */
+  char layout[SIBERIA_AUDIO_LAYOUT_MAX + 1];  /* "mono", "stereo", "quad", "7.1", or comma-separated channel names such as "Kick,Snare" */
+  int pid;                                    /* the publisher's */
+  int ready;                                  /* the publisher has said the stream is set up; 0 until then */
+  uint32_t sample_rate, channels, frames_per_block, blocks;
+  int readers;                                /* connected now; a lister sees it change within a few milliseconds */
+  uint64_t blocks_written, late_blocks;       /* from siberia_audio_reader_stream only */
+} siberia_audio_stream_info;
+
 typedef struct siberia_audio_publisher siberia_audio_publisher;
 typedef struct siberia_audio_reader siberia_audio_reader;
 
@@ -86,6 +102,17 @@ int siberia_audio_readers(const siberia_audio_publisher *p);
 /* Counts for the whole stream and for each connected reader. Reads shared memory only. */
 void siberia_audio_publisher_stats(const siberia_audio_publisher *p, siberia_audio_publisher_counts *out);
 
+/* The stream's project, as for siberia_cv_bank_project: clears ready. An empty or NULL tag asks for
+ * one only if another stream already has this project open: "2", "3" and so on. The tag used is
+ * copied to tag_out when it isn't NULL, which must hold SIBERIA_AUDIO_LABEL_MAX + 1 bytes. A new
+ * stream's project is its own name. Not for an audio thread. */
+int siberia_audio_project(siberia_audio_publisher *p, const char *project, const char *tag, char *tag_out);
+/* The publisher has finished setting up (a stream starts not ready). Not for an audio thread. */
+void siberia_audio_ready(siberia_audio_publisher *p);
+/* Names the channels: "mono", "stereo", "quad", "7.1" or custom names separated by commas. NULL or
+ * empty restores the default for the channel count. Not for an audio thread. */
+int siberia_audio_layout(siberia_audio_publisher *p, const char *layout);
+
 /* ---- Reading ---- */
 
 int siberia_audio_connect(const char *name, siberia_audio_reader **out);
@@ -99,8 +126,11 @@ int siberia_audio_read(siberia_audio_reader *r, float *out, uint32_t capacity_fr
 /* This reader's counts since it connected. */
 int siberia_audio_stats(const siberia_audio_reader *r, siberia_audio_counts *out);
 
-/* Streams on this Mac, for this user. Returns how many names were written. */
-int siberia_audio_list(siberia_stream_info *out, int max);
+/* The stream's identity, format, reader count and block counts as they are now. */
+int siberia_audio_reader_stream(siberia_audio_reader *r, siberia_audio_stream_info *out);
+
+/* Streams on this Mac, for this user, without connecting. Returns how many were written. */
+int siberia_audio_list(siberia_audio_stream_info *out, int max);
 
 #ifdef __cplusplus
 }

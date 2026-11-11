@@ -9,6 +9,7 @@
 #include <servers/bootstrap.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,8 @@
 #define MSG_CONNECTED 0x53410002
 #define CACHE_LINE 128
 #define RETRIES 64
+#define TEXT (SIBERIA_AUDIO_LABEL_MAX + 1)
+#define LAYOUT (SIBERIA_AUDIO_LAYOUT_MAX + 1)
 
 /* The shared block: a prefix, then blocks slots of `stride` bytes each at `slots_offset`.
  * head is the sequence of the newest complete block (0 before the first). Block n lives in slot
@@ -30,6 +33,9 @@ typedef struct {
   uint32_t sample_rate, channels, frames, blocks;
   uint32_t stride, slots_offset;
   int32_t pid;
+  _Atomic uint32_t generation; /* odd while the publisher edits the identity text below */
+  _Atomic uint32_t ready;
+  char project[TEXT], tag[TEXT], layout[LAYOUT];
   _Alignas(CACHE_LINE) _Atomic uint64_t head;
   _Alignas(CACHE_LINE) _Atomic uint64_t late; /* blocks written late; publisher only */
 } header;
@@ -87,6 +93,8 @@ struct siberia_audio_publisher {
   uint32_t stride, blocks, frames, channels;
   uint64_t head; /* this thread's copy of h->head */
   uint64_t last_time, late_ns, late; /* previous block's time_ns, the late threshold, late count */
+  pthread_mutex_t entry_lock; /* the registry file is rewritten from the app thread and the queue */
+  char name[SIBERIA_NAME_MAX + 1];
   mach_port_t memory, service;
   dispatch_queue_t queue;
   dispatch_source_t source;
@@ -131,25 +139,89 @@ static void unmap_block(void *p, size_t size) { if (p) mach_vm_deallocate(mach_t
 
 /* ---- The registry: audio streams have their own folder ---- */
 
-int siberia_audio_list(siberia_stream_info *out, int max) {
-  char dir[960], path[1280], service[128];
-  int n = 0, pid;
+/* The entry: "<pid> <service>\n<ready>\n<project>\n<tag>\n<layout>\n<rate> <channels> <frames> <blocks> <readers>\n". */
+static void copy_text(char *to, const char *from, size_t size) { snprintf(to, size, "%s", from ? from : ""); }
+static void chomp(char *s) { size_t n = strlen(s); while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = 0; }
+
+static int valid_text(const char *s, size_t max, int required) {
+  if (!s || !*s) return !required;
+  if (strlen(s) > max) return 0;
+  for (; *s; s++) if ((unsigned char)*s < 32) return 0;
+  return 1;
+}
+
+static void default_layout(uint32_t channels, char *out) {
+  switch (channels) {
+    case 1: copy_text(out, "mono", LAYOUT); break;
+    case 2: copy_text(out, "stereo", LAYOUT); break;
+    case 4: copy_text(out, "quad", LAYOUT); break;
+    case 8: copy_text(out, "7.1", LAYOUT); break;
+    default: snprintf(out, LAYOUT, "%u ch", channels);
+  }
+}
+
+static int read_info(const char *path, const char *name, siberia_audio_stream_info *out) {
+  char line[256], service[128];
+  FILE *f = fopen(path, "r");
+  if (!f) return -1;
+  memset(out, 0, sizeof *out);
+  int ok = fgets(line, sizeof line, f) && sscanf(line, "%d %127s", &out->pid, service) == 2;
+  copy_text(out->name, name, sizeof out->name);
+  copy_text(out->project, name, sizeof out->project); /* until the publisher writes its own */
+  if (ok && fgets(line, sizeof line, f)) out->ready = atoi(line) != 0;
+  if (ok && fgets(line, sizeof line, f)) { chomp(line); copy_text(out->project, line, sizeof out->project); }
+  if (ok && fgets(line, sizeof line, f)) { chomp(line); copy_text(out->tag, line, sizeof out->tag); }
+  if (ok && fgets(line, sizeof line, f)) { chomp(line); copy_text(out->layout, line, sizeof out->layout); }
+  if (ok && fgets(line, sizeof line, f)) {
+    unsigned a = 0, b = 0, c = 0, d = 0, e = 0;
+    sscanf(line, "%u %u %u %u %u", &a, &b, &c, &d, &e);
+    out->sample_rate = a; out->channels = b; out->frames_per_block = c; out->blocks = d; out->readers = (int)e;
+  }
+  fclose(f);
+  return ok ? 0 : -1;
+}
+
+int siberia_audio_list(siberia_audio_stream_info *out, int max) {
+  char dir[960], path[1280], name[SIBERIA_NAME_MAX + 1];
+  int n = 0;
   if (!out || max <= 0 || siberia__registry_dir(KIND, dir, sizeof dir)) return 0;
   DIR *d = opendir(dir);
   if (!d) return 0;
   for (struct dirent *e; n < max && (e = readdir(d));) {
     if (e->d_name[0] == '.' || strstr(e->d_name, ".tmp")) continue;
     snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
-    if (siberia__read_entry(path, &pid, service, sizeof service)) continue;
-    if (!siberia__pid_alive(pid)) { unlink(path); continue; } /* left behind by a crash */
-    siberia__decode_name(e->d_name, out[n].name);
-    out[n++].pid = pid;
+    siberia__decode_name(e->d_name, name);
+    if (read_info(path, name, &out[n])) continue;
+    if (!siberia__pid_alive(out[n].pid)) { unlink(path); continue; } /* left behind by a crash */
+    n++;
   }
   closedir(d);
   return n;
 }
 
 /* ---- Publisher ---- */
+
+static int count_readers(const header *h) {
+  int n = 0;
+  for (int r = 0; r < SIBERIA_AUDIO_READERS_MAX; r++) n += atomic_load(&((const prefix *)h)->readers[r].pid) != 0;
+  return n;
+}
+
+static void write_entry(siberia_audio_publisher *p) {
+  char tmp[1100];
+  pthread_mutex_lock(&p->entry_lock);
+  if (p->path[0]) {
+    snprintf(tmp, sizeof tmp, "%s.%d.tmp", p->path, getpid());
+    FILE *f = fopen(tmp, "w");
+    if (f) {
+      fprintf(f, "%d %s\n%u\n%s\n%s\n%s\n%u %u %u %u %d\n", getpid(), p->service_name, atomic_load(&p->h->ready), p->h->project, p->h->tag, p->h->layout,
+              p->h->sample_rate, p->channels, p->frames, p->blocks, count_readers(p->h));
+      fclose(f);
+      if (rename(tmp, p->path)) unlink(tmp); /* atomic, so a lister sees the old file or the new one */
+    }
+  }
+  pthread_mutex_unlock(&p->entry_lock);
+}
 
 static void drop_reader(siberia_audio_publisher *p, mach_port_t token) {
   for (int i = 0; i < SIBERIA_AUDIO_READERS_MAX; i++) {
@@ -159,6 +231,7 @@ static void drop_reader(siberia_audio_publisher *p, mach_port_t token) {
     mach_port_deallocate(mach_task_self(), token);
   }
   mach_port_deallocate(mach_task_self(), token); /* the notification's own reference */
+  write_entry(p);
 }
 
 static void answer_connect(siberia_audio_publisher *p, connect_msg *in) {
@@ -176,6 +249,7 @@ static void answer_connect(siberia_audio_publisher *p, connect_msg *in) {
     atomic_store(&e->cursor, 0); atomic_store(&e->last_read_ns, 0); atomic_store(&e->read, 0); atomic_store(&e->skipped, 0); atomic_store(&e->late, 0);
     atomic_store(&e->pid, (uint32_t)in->pid);
     p->tokens[reader] = token;
+    write_entry(p);
   } else mach_port_deallocate(mach_task_self(), token);
 
   connected_msg out;
@@ -222,6 +296,7 @@ int siberia_audio_create(const char *name, const siberia_audio_format *f, siberi
   if (!p) return SIBERIA_ERR_SYSTEM;
   mach_port_t task = mach_task_self();
   int status = SIBERIA_ERR_SYSTEM;
+  pthread_mutex_init(&p->entry_lock, NULL);
   p->channels = fmt.channels;
   p->frames = fmt.frames_per_block;
   p->blocks = fmt.blocks;
@@ -240,6 +315,9 @@ int siberia_audio_create(const char *name, const siberia_audio_format *f, siberi
   p->h->stride = p->stride;
   p->h->slots_offset = (uint32_t)sizeof(prefix);
   p->late_ns = late_threshold(p->frames, fmt.sample_rate);
+  copy_text(p->name, name, sizeof p->name);
+  copy_text(p->h->project, name, TEXT);
+  default_layout(p->channels, p->h->layout);
   if (mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &p->service) != KERN_SUCCESS) goto fail;
   if (mach_port_insert_right(task, p->service, p->service, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) goto fail;
   snprintf(p->service_name, sizeof p->service_name, "com.cyberyak.siberia-audio.%d.%u.%llu", getpid(), atomic_fetch_add(&counter, 1), siberia_now_ns());
@@ -249,6 +327,7 @@ int siberia_audio_create(const char *name, const siberia_audio_format *f, siberi
 #pragma clang diagnostic pop
   if (siberia__entry_path(KIND, name, p->path, sizeof p->path)) goto fail;
   if ((status = siberia__claim_name(p->path, p->service_name)) != SIBERIA_OK) { p->path[0] = 0; goto fail; }
+  write_entry(p);
   p->queue = dispatch_queue_create("siberia.audio", DISPATCH_QUEUE_SERIAL);
   p->cancelled = dispatch_semaphore_create(0);
   p->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, p->service, 0, p->queue);
@@ -279,6 +358,7 @@ void siberia_audio_destroy(siberia_audio_publisher *p) {
   if (p->service) { mach_port_mod_refs(task, p->service, MACH_PORT_RIGHT_RECEIVE, -1); mach_port_deallocate(task, p->service); }
   unmap_block(p->h, p->size);
   if (p->memory) mach_port_deallocate(task, p->memory);
+  pthread_mutex_destroy(&p->entry_lock);
   free(p);
 }
 
@@ -322,6 +402,59 @@ void siberia_audio_publisher_stats(const siberia_audio_publisher *p, siberia_aud
     s->read = atomic_load(&e->read); s->skipped = atomic_load(&e->skipped); s->late = atomic_load(&e->late);
     out->read += s->read; out->skipped += s->skipped;
   }
+}
+
+/* ---- Identity: project, tag, ready and layout, as for CV banks ---- */
+
+static void begin_edit(siberia_audio_publisher *p) { atomic_fetch_add(&p->h->generation, 1); }
+static void end_edit(siberia_audio_publisher *p) { atomic_fetch_add(&p->h->generation, 1); }
+
+/* The tag for a project: none if no other stream has it open untagged, else the lowest free number. */
+static void choose_tag(const siberia_audio_publisher *p, const char *project, char *tag) {
+  siberia_audio_stream_info all[64];
+  int n = siberia_audio_list(all, 64), used_plain = 0;
+  uint64_t used = 0; /* bit i: tag "i" taken */
+  for (int i = 0; i < n; i++) {
+    if (!strcmp(all[i].name, p->name) || strcmp(all[i].project, project)) continue;
+    if (!all[i].tag[0]) used_plain = 1;
+    else { int t = atoi(all[i].tag); char back[16]; snprintf(back, sizeof back, "%d", t); if (t > 1 && t < 64 && !strcmp(back, all[i].tag)) used |= 1ull << t; }
+  }
+  tag[0] = 0;
+  if (!used_plain) return;
+  for (int t = 2; t < 64; t++) if (!(used >> t & 1)) { snprintf(tag, TEXT, "%d", t); return; }
+}
+
+int siberia_audio_project(siberia_audio_publisher *p, const char *project, const char *tag, char *tag_out) {
+  if (!p || !valid_text(project, SIBERIA_AUDIO_LABEL_MAX, 1) || !valid_text(tag, SIBERIA_AUDIO_LABEL_MAX, 0)) return SIBERIA_ERR_ARGUMENT;
+  char chosen[TEXT];
+  if (tag && tag[0]) copy_text(chosen, tag, TEXT);
+  else choose_tag(p, project, chosen);
+  begin_edit(p);
+  atomic_store(&p->h->ready, 0);
+  copy_text(p->h->project, project, TEXT);
+  copy_text(p->h->tag, chosen, TEXT);
+  end_edit(p);
+  write_entry(p);
+  if (tag_out) copy_text(tag_out, chosen, TEXT);
+  return SIBERIA_OK;
+}
+
+void siberia_audio_ready(siberia_audio_publisher *p) {
+  if (!p) return;
+  begin_edit(p);
+  atomic_store(&p->h->ready, 1);
+  end_edit(p);
+  write_entry(p);
+}
+
+int siberia_audio_layout(siberia_audio_publisher *p, const char *layout) {
+  if (!p || !valid_text(layout, SIBERIA_AUDIO_LAYOUT_MAX, 0)) return SIBERIA_ERR_ARGUMENT;
+  begin_edit(p);
+  if (layout && layout[0]) copy_text(p->h->layout, layout, LAYOUT);
+  else default_layout(p->channels, p->h->layout);
+  end_edit(p);
+  write_entry(p);
+  return SIBERIA_OK;
 }
 
 /* ---- Reader ---- */
@@ -456,6 +589,27 @@ int siberia_audio_read(siberia_audio_reader *r, float *out, uint32_t capacity_fr
     return SIBERIA_OK;
   }
   return SIBERIA_NO_NEW_FRAME;
+}
+
+int siberia_audio_reader_stream(siberia_audio_reader *r, siberia_audio_stream_info *out) {
+  if (!r || !out) return SIBERIA_ERR_ARGUMENT;
+  memset(out, 0, sizeof *out);
+  const header *h = r->h;
+  for (int i = 0; i < RETRIES; i++) {
+    uint32_t g = atomic_load_explicit(&h->generation, memory_order_acquire);
+    if (g & 1) { sched_yield(); continue; }
+    memcpy(out->project, h->project, TEXT); memcpy(out->tag, h->tag, TEXT); memcpy(out->layout, h->layout, LAYOUT);
+    out->ready = (int)atomic_load_explicit(&h->ready, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    if (atomic_load_explicit(&h->generation, memory_order_relaxed) == g) break;
+  }
+  out->project[TEXT - 1] = out->tag[TEXT - 1] = out->layout[LAYOUT - 1] = 0;
+  out->pid = h->pid;
+  out->sample_rate = h->sample_rate; out->channels = r->channels; out->frames_per_block = r->frames; out->blocks = r->blocks;
+  out->readers = count_readers(h);
+  out->blocks_written = atomic_load(&h->head);
+  out->late_blocks = atomic_load(&h->late);
+  return SIBERIA_OK;
 }
 
 int siberia_audio_stats(const siberia_audio_reader *r, siberia_audio_counts *out) {
