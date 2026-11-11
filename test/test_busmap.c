@@ -83,6 +83,15 @@ int main(void) {
   CHECK(no == 1 && ok == 0, "refused when remote edits are off (ok=%d refused=%d)", ok, no);
   sbus_map_remote_edits(owner, 1);
 
+  // the text form used by `bus-monitor --map-set` and the bindings
+  seq = sbus_map_send_text(viewer, 0, "op=add gain=2 src=cv|show|a|lfo dst=param|vrs|b|speed"); t0 = sbus_now_ns(); ok = no = 0;
+  CHECK(seq > 0, "map_send_text");
+  while (ms_since(t0) < 500) { if (sbus_cue_state(viewer, (uint32_t)seq, &ex, &ok, &no) == 1) break; usleep(200); }
+  CHECK(ok == 1, "text MAP_SET acked");
+  CHECK(sbus_map_send_text(viewer, 0, "op=bogus") < 0 && sbus_map_send_text(viewer, 0, "gain=1") < 0, "bad text rejected");
+  sbus_map_info(owner, &os);
+  CHECK(os.count == 202, "owner has 202 (%d)", os.count);
+
   // a second owner stays a viewer
   sbus *second = open_peer(port, "Other", 0); usleep(500000);
   CHECK(sbus_map_own(second, 1, 0) == -1, "second owner refused");
