@@ -149,6 +149,7 @@ test-bus: build/test_bus build/bus-monitor build/libsiberia_bus.dylib build/test
 	python3 bindings/python/test_bus.py
 	python3 bindings/python/test_state.py
 	python3 bindings/python/test_map.py
+	python3 bindings/python/test_utf8.py
 test-bus-node: build/libsiberia_bus.a
 	$(MAKE) -s build/siberia_bus_node.node
 	node bindings/node/test.js build/siberia_bus_node.node

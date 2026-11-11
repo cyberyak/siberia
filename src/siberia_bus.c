@@ -1508,6 +1508,11 @@ int sbus_peer_ports_json(sbus *b, uint64_t sender, char *out, size_t size) {
 
 /* A small reader for exactly the form above (any key order, unknown keys skipped). */
 static const char *jw(const char *p) { while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++; return p; }
+static unsigned jhex4(const char **pp) { /* up to 4 hex digits of a \u escape */
+  const char *p = *pp; unsigned v = 0;
+  for (int k = 0; k < 4 && *p; k++) { char h = *p++; v = v * 16 + (unsigned)(h >= 'a' ? h - 'a' + 10 : h >= 'A' ? h - 'A' + 10 : h - '0'); }
+  *pp = p; return v;
+}
 static const char *jstring(const char *p, char *out, size_t sz) { /* p at the opening quote */
   size_t n = 0; p++;
   while (*p && *p != '"') {
@@ -1515,8 +1520,16 @@ static const char *jstring(const char *p, char *out, size_t sz) { /* p at the op
     if (c == '\\' && *p) {
       c = *p++;
       if (c == 'n') c = '\n'; else if (c == 't') c = '\t'; else if (c == 'r') c = '\r';
-      else if (c == 'u') { unsigned v = 0; for (int k = 0; k < 4 && *p; k++) { char h = *p++; v = v * 16 + (unsigned)(h >= 'a' ? h - 'a' + 10 : h >= 'A' ? h - 'A' + 10 : h - '0'); } if (v >= 0x800) { if (out && n + 3 < sz) { out[n++] = (char)(0xE0 | (v >> 12)); out[n++] = (char)(0x80 | ((v >> 6) & 0x3F)); } c = (char)(0x80 | (v & 0x3F)); }
-        else if (v >= 0x80) { if (out && n + 2 < sz) out[n++] = (char)(0xC0 | (v >> 6)); c = (char)(0x80 | (v & 0x3F)); }
+      else if (c == 'u') {
+        unsigned v = jhex4(&p);
+        if (v >= 0xD800 && v < 0xDC00 && p[0] == '\\' && p[1] == 'u') { /* high surrogate: pair it with a following low one */
+          const char *q = p + 2; unsigned lo = jhex4(&q);
+          if (lo >= 0xDC00 && lo < 0xE000) { p = q; v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00); }
+        }
+        if (v >= 0xD800 && v < 0xE000) continue; /* lone surrogate: not encodable as UTF-8, dropped */
+        if (v >= 0x10000) { if (out && n + 4 < sz) { out[n++] = (char)(0xF0 | (v >> 18)); out[n++] = (char)(0x80 | ((v >> 12) & 0x3F)); out[n++] = (char)(0x80 | ((v >> 6) & 0x3F)); } else continue; c = (char)(0x80 | (v & 0x3F)); }
+        else if (v >= 0x800) { if (out && n + 3 < sz) { out[n++] = (char)(0xE0 | (v >> 12)); out[n++] = (char)(0x80 | ((v >> 6) & 0x3F)); } else continue; c = (char)(0x80 | (v & 0x3F)); }
+        else if (v >= 0x80) { if (out && n + 2 < sz) out[n++] = (char)(0xC0 | (v >> 6)); else continue; c = (char)(0x80 | (v & 0x3F)); }
         else c = (char)v; }
     }
     if (out && n + 1 < sz) out[n++] = c;

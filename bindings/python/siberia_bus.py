@@ -103,7 +103,7 @@ class Bus:
             return None
         try:
             self._l.sbus_event_json(self._ev, self._out, len(self._out))
-            ev = json.loads(self._out.value.decode())
+            ev = json.loads(self._out.value.decode(errors="replace"))  # wire strings are not checked UTF-8
         finally:
             self._l.sbus_event_free(self._ev)  # a STATE event owns its payload
         if ev.get("type") == "PORTS" and self._ports_cbs:
@@ -129,7 +129,7 @@ class Bus:
         """Latest cached JSON text of (sender, topic), or None."""
         buf = C.create_string_buffer(_STATE_MAX + 1)
         n = self._l.sbus_state_get(self._b, sender, topic.encode(), buf, len(buf), None)
-        return buf.raw[:n].decode() if n >= 0 else None
+        return buf.raw[:n].decode(errors="replace") if n >= 0 else None
 
     def events(self, timeout_ms=0):
         while True:
@@ -141,7 +141,7 @@ class Bus:
     def peers(self):
         out = C.create_string_buffer(81920)
         self._l.sbus_peers_json(self._b, out, len(out))
-        peers = json.loads(out.value.decode() or "[]")
+        peers = json.loads(out.value.decode(errors="replace") or "[]")
         for p in peers:
             p["sender_id"] = int(p["sender"], 16)  # JSON carries ids as hex strings
         return peers
@@ -150,7 +150,7 @@ class Bus:
         """The mapping table as a dict: owner, generation, owner_away, mappings (owner or viewer view)."""
         out = C.create_string_buffer(262144)
         self._l.sbus_map_json(self._b, out, len(out))
-        return json.loads(out.value.decode())
+        return json.loads(out.value.decode(errors="replace"))
 
     def map_own(self, remote_edits=True, generation=0):
         """Become the mapping owner (the console). Returns False if another owner is on the bus (stay a viewer)."""
@@ -209,7 +209,7 @@ class Bus:
         body = [dict({"project": "", "tag": "", "status": "live"}, **e) for e in entries]
         buf = (_Port * MAX_PORTS)()
         gen, page, pages, st = C.c_uint32(), C.c_int(), C.c_int(), C.create_string_buffer(64)
-        n = self._l.sbus_ports_from_json(json.dumps({"ports": body}).encode(), C.byref(gen), C.byref(page), C.byref(pages),
+        n = self._l.sbus_ports_from_json(json.dumps({"ports": body}, ensure_ascii=False).encode(), C.byref(gen), C.byref(page), C.byref(pages),
                                          st, buf, MAX_PORTS)
         if n < 0:
             raise ValueError("ports: not a list of ports, or more than %d" % MAX_PORTS)
@@ -224,7 +224,7 @@ class Bus:
         out = C.create_string_buffer(81920)
         if self._l.sbus_peer_ports_json(self._b, sender, out, len(out)) < 0:
             return None
-        o = json.loads(out.value.decode())
+        o = json.loads(out.value.decode(errors="replace"))
         return {"generation": o["generation"], "state": o["state"], "ports": o["ports"]}
 
     def close(self):
