@@ -82,8 +82,15 @@ Each subscriber can report its next refresh, and the publisher can start renderi
 | Format | Bytes per pixel | 4K buffer | Status |
 |---|---|---|---|
 | `BGRA` 8-bit | 4 | 33 MB | Tested |
-| 10-bit RGB | 4 | 33 MB | Planned |
+| 10-bit RGB (`R10k`) | 4 | 33 MB | Tested (SIB-19: created, written and read across processes with the format kept) |
 | `RGhA` 16-bit float | 8 | 66 MB | Planned |
+
+## Stream metadata, resize, many subscribers, Python (SIB-19)
+
+- **Metadata:** `siberia_publisher_set_meta` stores colour space (0 sRGB, 1 Rec. 709, 2 linear), alpha, nominal frame rate (milli-fps), publisher app and project/tag in the control block. Subscribers read it any time with `siberia_subscriber_meta`. It carries over a resize.
+- **Resize:** `siberia_publisher_replace` creates the new ring under the same name with generation + 1, then marks the old one replaced and destroys it. `siberia_subscriber_acquire` returns `SIBERIA_RESIZED`; `siberia_subscriber_reconnect` keeps the same handle (and its place), after which the caller re-imports textures with `siberia_subscriber_surface`. The name is briefly unclaimed between unlinking the old entry and linking the new one, so a new subscriber may see "not found" for an instant and should retry.
+- **Many subscribers:** each `siberia_subscriber` handle holds its own claim and reader place, so a process can hold N. `test_many_subscribers` runs 4 publishers at 4K into 4 handles in one process with no torn frame; frames are read in place from the IOSurface, with no CPU copy.
+- **Python:** `bindings/python/siberia_video.py` (ctypes over `build/libsiberia.dylib`, `make build/libsiberia.dylib`) offers `Publisher` and `Subscriber`. `make test-python-video` publishes a test pattern from a second process, reads it back, follows a 1080p to 4K resize, and times a 1080p in-process publish, acquire and read round trip (median 0.013 ms).
 
 ## Electron
 
@@ -96,7 +103,6 @@ Tested with Electron 45.2.3 through `bindings/electron`. Both Electron APIs belo
 ## Open questions
 
 - How should sandboxed apps discover streams? The current file and Mach service approach won't work for them.
-- How should a stream change size or format while running? Today a publisher must close and recreate it.
 - Should subscribers get a second claim, so GPU work can overlap across refreshes? That would need more buffers.
-- Which pixel formats beyond `BGRA` need testing?
+- `RGhA` 16-bit float is still untested.
 - Should Syphon compatibility be a separate adapter?
