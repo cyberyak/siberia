@@ -25,6 +25,7 @@ typedef enum {
   SIBERIA_NO_FREE_SLOT = 2,  /* drop this frame; only expected while a crash is being cleaned up */
   SIBERIA_BUSY = 3,          /* release the frame you hold first */
   SIBERIA_CLOSED = 4,        /* the publisher has gone */
+  SIBERIA_RESIZED = 5,       /* the publisher recreated the stream; call siberia_subscriber_reconnect */
   SIBERIA_ERR_ARGUMENT = -1,
   SIBERIA_ERR_NAME_TAKEN = -2,
   SIBERIA_ERR_NOT_FOUND = -3,
@@ -49,6 +50,15 @@ typedef struct {
   uint32_t bytes_per_pixel;
   uint32_t color_space;      /* passed through untouched: 0 sRGB, others to be defined */
 } siberia_format;
+
+/* What a mixer channel shows about a stream. Read any time, no message needed. */
+typedef struct {
+  uint32_t color_space;      /* 0 sRGB, 1 Rec. 709, 2 linear */
+  uint32_t alpha;            /* 1 if the alpha channel is meaningful */
+  uint32_t fps_milli;        /* nominal frame rate; 60000 is 60 fps */
+  char app[32];              /* publishing app */
+  char tag[64];              /* project or tag, same identity rules as CV banks */
+} siberia_stream_meta;
 
 /* The most any connected subscriber currently needs. Zero size or rate means "everything". */
 typedef struct {
@@ -78,6 +88,11 @@ int siberia_publisher_begin(siberia_publisher *p, siberia_frame *frame);
 /* Call when the GPU has finished writing the buffer, not merely when the work is submitted. */
 int siberia_publisher_commit(siberia_publisher *p, const siberia_frame *frame);
 void siberia_publisher_cancel(siberia_publisher *p, const siberia_frame *frame);
+/* Recreates the ring under the same name with a new size or format and generation + 1. Subscribers
+ * see SIBERIA_RESIZED from acquire. On success the old publisher is destroyed and *out is the new one. */
+int siberia_publisher_replace(siberia_publisher *old, const siberia_format *format, int max_subscribers, siberia_publisher **out);
+int siberia_publisher_set_meta(siberia_publisher *p, const siberia_stream_meta *meta);
+uint32_t siberia_publisher_generation(const siberia_publisher *p);
 void siberia_publisher_demand(siberia_publisher *p, siberia_demand *out);
 /* Every buffer, for creating GPU textures up front. */
 int siberia_publisher_slot_count(const siberia_publisher *p);
@@ -85,6 +100,10 @@ IOSurfaceRef siberia_publisher_surface(const siberia_publisher *p, int slot);
 
 int siberia_subscriber_connect(const char *name, siberia_subscriber **out);
 void siberia_subscriber_close(siberia_subscriber *s);
+int siberia_subscriber_meta(const siberia_subscriber *s, siberia_stream_meta *out);
+uint32_t siberia_subscriber_generation(const siberia_subscriber *s);
+/* After SIBERIA_RESIZED: same handle, new ring. Re-import textures with siberia_subscriber_surface. */
+int siberia_subscriber_reconnect(siberia_subscriber *s);
 void siberia_subscriber_format(const siberia_subscriber *s, siberia_format *out);
 /* Claims the newest frame, which stays valid until release. One frame at a time. */
 int siberia_subscriber_acquire(siberia_subscriber *s, siberia_frame *frame);

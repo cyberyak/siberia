@@ -44,6 +44,14 @@ static int child(const char *role, const char *name, const char *arg) {
     siberia_publisher *p; if (siberia_publisher_create(name, &BGRA, 1, &p)) return 2;
     publish(p); puts("ready"); for (;;) pause();
   }
+  if (!strcmp(role, "fill4k")) { // publishes 4K frames whose pixels all equal the sequence
+    siberia_format k = { 3840, 2160, 'BGRA', 4, 0 }; siberia_publisher *p; if (siberia_publisher_create(name, &k, 1, &p)) return 2;
+    int n = siberia_publisher_slot_count(p); uint32_t *px[10]; for (int i = 0; i < n; i++) px[i] = pixels(siberia_publisher_surface(p, i));
+    size_t count = IOSurfaceGetBytesPerRow(siberia_publisher_surface(p, 0)) * k.height / 4; siberia_frame f; puts("ready");
+    uint64_t end = siberia_now_ns() + (uint64_t)atoi(arg) * 1000000000ull;
+    while (siberia_now_ns() < end) { if (siberia_publisher_begin(p, &f)) continue; uint32_t v = (uint32_t)f.sequence, *d = px[f.slot]; for (size_t i = 0; i < count; i += 16) d[i] = v; d[count - 1] = v; d[0] = v; siberia_publisher_commit(p, &f); usleep(4000); }
+    siberia_publisher_destroy(p); return 0;
+  }
   siberia_subscriber *s = NULL;
   for (int i = 0; i < 100 && siberia_subscriber_connect(name, &s); i++) wait_ms(20);
   if (!s) { puts("no-connect"); return 2; }
@@ -234,6 +242,55 @@ static void test_no_system_calls(void) { // the claim that a frame costs no kern
   siberia_subscriber_close(s); siberia_publisher_destroy(p);
 }
 
+static void test_meta_and_resize(void) {
+  char *name = unique(); siberia_publisher *p; siberia_subscriber *s; siberia_frame f; siberia_stream_meta m, g; siberia_format fmt;
+  siberia_format hd = { 1920, 1080, 'BGRA', 4, 0 }, uhd = { 3840, 2160, 'BGRA', 4, 0 };
+  EQ(siberia_publisher_create(name, &hd, 1, &p), SIBERIA_OK);
+  memset(&m, 0, sizeof m); m.color_space = 1; m.alpha = 1; m.fps_milli = 60000; strcpy(m.app, "VRS"); strcpy(m.tag, "show 1");
+  EQ(siberia_publisher_set_meta(p, &m), SIBERIA_OK);
+  EQ(siberia_subscriber_connect(name, &s), SIBERIA_OK);
+  EQ(siberia_subscriber_meta(s, &g), SIBERIA_OK); EQ(g.color_space, 1); EQ(g.alpha, 1); EQ(g.fps_milli, 60000); EQ(strcmp(g.app, "VRS"), 0); EQ(strcmp(g.tag, "show 1"), 0);
+  EQ(siberia_subscriber_generation(s), 1);
+  publish(p); EQ(siberia_subscriber_acquire(s, &f), SIBERIA_OK); siberia_subscriber_release(s);
+  EQ(siberia_publisher_replace(p, &uhd, 1, &p), SIBERIA_OK);
+  EQ(siberia_subscriber_acquire(s, &f), SIBERIA_RESIZED);
+  EQ(siberia_subscriber_reconnect(s), SIBERIA_OK);
+  siberia_subscriber_format(s, &fmt); EQ(fmt.width, 3840); EQ(fmt.height, 2160); EQ(siberia_subscriber_generation(s), 2);
+  EQ(siberia_subscriber_meta(s, &g), SIBERIA_OK); EQ(strcmp(g.app, "VRS"), 0); // meta carries over
+  EQ(siberia_subscriber_acquire(s, &f), SIBERIA_NO_NEW_FRAME);
+  publish(p); EQ(siberia_subscriber_acquire(s, &f), SIBERIA_OK); EQ(IOSurfaceGetWidth(f.surface), 3840); siberia_subscriber_release(s);
+  siberia_subscriber *other; EQ(siberia_subscriber_connect(name, &other), SIBERIA_ERR_FULL); // one place, held by s
+  siberia_subscriber_close(s); siberia_publisher_destroy(p);
+}
+
+static void test_10bit(void) {
+  char *name = unique(); siberia_publisher *p; siberia_subscriber *s; siberia_frame w, r; siberia_format f10 = { 256, 256, 'R10k', 4, 0 };
+  EQ(siberia_publisher_create(name, &f10, 1, &p), SIBERIA_OK); EQ(siberia_subscriber_connect(name, &s), SIBERIA_OK);
+  EQ(siberia_publisher_begin(p, &w), SIBERIA_OK); EQ(IOSurfaceGetPixelFormat(w.surface), 'R10k');
+  uint32_t *d = pixels(w.surface); d[7] = 0xDEADBEEF; IOSurfaceUnlock(w.surface, 0, NULL); siberia_publisher_commit(p, &w);
+  EQ(siberia_subscriber_acquire(s, &r), SIBERIA_OK); EQ(IOSurfaceGetPixelFormat(r.surface), 'R10k');
+  uint32_t *q = pixels(r.surface); EQ(q[7], 0xDEADBEEF); IOSurfaceUnlock(r.surface, 0, NULL);
+  siberia_subscriber_release(s); siberia_subscriber_close(s); siberia_publisher_destroy(p);
+}
+
+// One process holding four subscribers on four 4K publishers: no torn frame, no copy (we only read the surface).
+static void test_many_subscribers(void) {
+  enum { N = 4 }; char names[N][64]; int fds[N]; pid_t pids[N]; siberia_subscriber *s[N]; uint32_t *px[N][10]; char line[64];
+  for (int i = 0; i < N; i++) { snprintf(names[i], sizeof names[i], "%s", unique()); pids[i] = spawn_child("fill4k", names[i], "3", &fds[i]); read_line(fds[i], line, sizeof line); EQ(strcmp(line, "ready"), 0); EQ(siberia_subscriber_connect(names[i], &s[i]), SIBERIA_OK); }
+  for (int i = 0; i < N; i++) for (int k = 0; k < siberia_subscriber_slot_count(s[i]); k++) px[i][k] = pixels(siberia_subscriber_surface(s[i], k));
+  size_t count = IOSurfaceGetBytesPerRow(siberia_subscriber_surface(s[0], 0)) * 2160 / 4; long frames = 0, torn = 0; siberia_frame f;
+  uint64_t end = siberia_now_ns() + 2500000000ull;
+  while (siberia_now_ns() < end) for (int i = 0; i < N; i++) {
+    if (siberia_subscriber_acquire(s[i], &f) != SIBERIA_OK) continue;
+    const uint32_t *p = px[i][f.slot]; uint32_t want = (uint32_t)f.sequence; int bad = p[0] != want || p[count - 1] != want;
+    for (size_t j = 0; j < count; j += 16) if (p[j] != want) { bad = 1; break; }
+    torn += bad; frames++; siberia_subscriber_release(s[i]);
+  }
+  printf("  4 publishers at 4K, 4 subscribers in this process: %ld frames, %ld torn\n", frames, torn);
+  CHECK(frames > 100); EQ(torn, 0);
+  for (int i = 0; i < N; i++) { siberia_subscriber_close(s[i]); kill(pids[i], SIGKILL); waitpid(pids[i], NULL, 0); close(fds[i]); }
+}
+
 static void stress(int seconds, long *frames, long *torn, long *published, long *noslot) {
   char *name = unique(); siberia_publisher *p; enum { READERS = 3 }; int fds[READERS]; pid_t pids[READERS]; char secs[8]; snprintf(secs, sizeof secs, "%d", seconds);
   siberia_publisher_create(name, &BGRA, READERS, &p);
@@ -255,13 +312,13 @@ static void stress(int seconds, long *frames, long *torn, long *published, long 
 }
 
 int main(int argc, char **argv) {
-  self = argv[0];
+  self = argv[0]; setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc >= 5 && !strcmp(argv[1], "child")) return child(argv[2], argv[3], argv[4]);
   long frames, torn, published, noslot;
   const char *mode = argc > 1 ? argv[1] : "all";
   if (!strcmp(mode, "all")) {
 #define RUN(t) do { printf("%s\n", #t); t(); } while (0)
-    RUN(test_arguments); RUN(test_frames); RUN(test_demand); RUN(test_registry); RUN(test_full); RUN(test_graceful_close); RUN(test_subscriber_crash); RUN(test_publisher_crash); RUN(test_leaks); RUN(test_no_system_calls);
+    RUN(test_arguments); RUN(test_frames); RUN(test_demand); RUN(test_registry); RUN(test_full); RUN(test_graceful_close); RUN(test_subscriber_crash); RUN(test_publisher_crash); RUN(test_meta_and_resize); RUN(test_10bit); RUN(test_many_subscribers); RUN(test_leaks); RUN(test_no_system_calls);
   }
   stress(4, &frames, &torn, &published, &noslot);
   printf("stress: published %ld, read %ld frames across 3 processes, %ld torn, %ld blocked\n", published, frames, torn, noslot);
