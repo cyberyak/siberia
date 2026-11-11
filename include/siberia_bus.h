@@ -6,8 +6,10 @@
  * of sbus_poll() as an event; sbus_event_json() prints it in the spec's JSON
  * debug form so bindings stay thin.
  *
- * Transport: UDP multicast (spec "UDP multicast, on the LAN"). The shared
- * memory transport is not implemented yet. */
+ * Transports: UDP multicast (spec "UDP multicast, on the LAN") and, between peers on
+ * the same Mac, shared memory (src/siberia_bus_shm.h). Both are used at once: a peer
+ * on this Mac is reached through its shared-memory ring, anything else through UDP,
+ * and UDP stays the fallback when shared memory is off or fails. */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -52,6 +54,7 @@ typedef struct {
   uint32_t output_latency_us;
   uint64_t host_id;       /* 0 = this Mac. Tests set it to pretend to be another Mac */
   int auto_ack;           /* 1 = answer cues with `accepted` by itself */
+  int no_shm;             /* 1 = UDP only (also: environment SBUS_NO_SHM). Default: shared memory between peers on this Mac */
 } sbus_config;
 
 typedef struct {
@@ -106,6 +109,8 @@ uint64_t sbus_now_ns(void);
 sbus *sbus_open(const sbus_config *cfg);   /* NULL on failure (socket errors) */
 void sbus_close(sbus *b);                  /* sends BYE */
 uint64_t sbus_sender_id(const sbus *b);
+int sbus_shm_active(const sbus *b);                    /* 1 when the shared-memory transport is set up (else UDP only) */
+int sbus_peer_transport(sbus *b, uint64_t sender);     /* 1 = shared memory, 0 = UDP, -1 unknown peer */
 uint64_t sbus_host_id(const sbus *b);
 
 /* Events. timeout_ms 0 = do not wait. Returns 1 when `ev` was filled. */
