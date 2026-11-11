@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     sbus_event ev; char js[2048];
     while (sbus_poll(b, &ev, 50)) { sbus_event_json(&ev, js, sizeof js); printf("event %s\n", js);
       if (ev.type == SBUS_PORTS) { /* print at once, so a change shows within the same second */
-        char pj[16384]; if (sbus_peer_ports_json(b, ev.from, pj, sizeof pj) > 0) printf("ports %s\n", pj);
+        char pj[81920]; if (sbus_peer_ports_json(b, ev.from, pj, sizeof pj) > 0) printf("ports %s\n", pj);
         print_ports(b); fflush(stdout);
       }
     }

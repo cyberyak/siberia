@@ -42,7 +42,7 @@ static napi_value Poll(napi_env env, napi_callback_info info) { /* (bus, timeout
   sbus_event_json(&ev, js, sizeof js); return jstr(env, js);
 }
 static napi_value Peers(napi_env env, napi_callback_info info) {
-  ARGS(1); static char js[16384]; sbus_peers_json(handle(env, a[0]), js, sizeof js); return jstr(env, js);
+  ARGS(1); static char js[81920]; sbus_peers_json(handle(env, a[0]), js, sizeof js); return jstr(env, js);
 }
 static napi_value Beat(napi_env env, napi_callback_info info) { /* (bus) -> [tempo, beat, phase, bar, beatInBar, playing] or null */
   ARGS(1); sbus_beat bt; sbus *b = handle(env, a[0]);
@@ -79,14 +79,14 @@ static napi_value CueGo(napi_env env, napi_callback_info info) { /* (bus, target
   return dbl(env, sbus_cue_send(handle(env, a[0]), SBUS_CUE_GO, id64(env, a[1]), key, "", num(env, a[3]), 0, 0, (uint32_t)i32(env, a[4]), 0, 0, 0, 0));
 }
 static napi_value Ports(napi_env env, napi_callback_info info) { /* (bus, '{"ports":[...]}' JSON, state) -> 0 or -1 */
-  ARGS(3); static char js[16384]; char state[64] = ""; sbus_port list[SBUS_MAX_PORTS]; char st[64]; uint32_t g; int pg, pgs;
+  ARGS(3); static char js[81920]; char state[64] = ""; sbus_port list[SBUS_MAX_PORTS]; char st[64]; uint32_t g; int pg, pgs;
   str(env, a[1], js, sizeof js); str(env, a[2], state, sizeof state);
   int n = sbus_ports_from_json(js, &g, &pg, &pgs, st, list, SBUS_MAX_PORTS);
   if (n < 0) { napi_throw_error(env, NULL, "ports: not a list of ports"); return NULL; }
   return dbl(env, sbus_ports(handle(env, a[0]), list, n, state));
 }
 static napi_value PeerPorts(napi_env env, napi_callback_info info) { /* (bus, senderHex) -> JSON string or null */
-  ARGS(2); static char js[16384];
+  ARGS(2); static char js[81920];
   if (sbus_peer_ports_json(handle(env, a[0]), id64(env, a[1]), js, sizeof js) < 0) return NULL;
   return jstr(env, js);
 }

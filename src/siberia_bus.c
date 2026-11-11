@@ -1231,7 +1231,7 @@ int sbus_peer_ports(sbus *b, uint64_t sender, sbus_port *out, int max, char *sta
   pthread_mutex_unlock(&b->mu); return r;
 }
 
-static void ports_json(const char *from, uint32_t gen, int page, int pages, const char *state, const sbus_port *ports, int n, char *out, size_t size) {
+static int ports_json(const char *from, uint32_t gen, int page, int pages, const char *state, const sbus_port *ports, int n, char *out, size_t size) {
   out[0] = 0; CAT("{\"v\":\"1.0\",\"type\":\"PORTS\"");
   if (from) CAT(",\"from\":\"%s\"", from);
   CAT(",\"generation\":%u,\"page\":%d,\"pages\":%d,\"state\":\"", gen, page, pages); jesc(out, size, state); CAT("\",\"ports\":[");
@@ -1243,9 +1243,11 @@ static void ports_json(const char *from, uint32_t gen, int page, int pages, cons
     CAT("\",\"tag\":\""); jesc(out, size, p->tag); CAT("\",\"status\":\"%s\"}", STATUS_NAMES[p->status <= 2 ? p->status : 2]);
   }
   CAT("]}");
+  return strlen(out) + 16 <= size ? 0 : -1; /* -1: the output did not fit (strings may be cut) */
 }
 int sbus_ports_to_json(uint32_t generation, int page, int pages, const char *state, const sbus_port *ports, int n, char *out, size_t size) {
-  ports_json(NULL, generation, page, pages, state, ports, n, out, size); return (int)strlen(out);
+  if (ports_json(NULL, generation, page, pages, state, ports, n, out, size) < 0) { out[0] = 0; return -1; }
+  return (int)strlen(out);
 }
 int sbus_peer_ports_json(sbus *b, uint64_t sender, char *out, size_t size) {
   sbus_port *list = malloc(sizeof(sbus_port) * SBUS_MAX_PORTS); char st[64] = ""; out[0] = 0; if (!list) return -1;
@@ -1255,7 +1257,9 @@ int sbus_peer_ports_json(sbus *b, uint64_t sender, char *out, size_t size) {
   pthread_mutex_lock(&b->mu);
   if (!sender || sender == b->id) gen = b->ports_gen; else { peer *p = find_peer(b, sender); if (p) gen = p->ports_gen; }
   pthread_mutex_unlock(&b->mu);
-  ports_json(from, gen, 0, 1, st, list, n, out, size); free(list); return (int)strlen(out);
+  int bad = ports_json(from, gen, 0, 1, st, list, n, out, size); free(list);
+  if (bad < 0) { out[0] = 0; return -1; }
+  return (int)strlen(out);
 }
 
 /* A small reader for exactly the form above (any key order, unknown keys skipped). */
@@ -1267,7 +1271,9 @@ static const char *jstring(const char *p, char *out, size_t sz) { /* p at the op
     if (c == '\\' && *p) {
       c = *p++;
       if (c == 'n') c = '\n'; else if (c == 't') c = '\t'; else if (c == 'r') c = '\r';
-      else if (c == 'u') { unsigned v = 0; for (int k = 0; k < 4 && *p; k++) { char h = *p++; v = v * 16 + (unsigned)(h >= 'a' ? h - 'a' + 10 : h >= 'A' ? h - 'A' + 10 : h - '0'); } c = (char)v; }
+      else if (c == 'u') { unsigned v = 0; for (int k = 0; k < 4 && *p; k++) { char h = *p++; v = v * 16 + (unsigned)(h >= 'a' ? h - 'a' + 10 : h >= 'A' ? h - 'A' + 10 : h - '0'); } if (v >= 0x800) { if (out && n + 3 < sz) { out[n++] = (char)(0xE0 | (v >> 12)); out[n++] = (char)(0x80 | ((v >> 6) & 0x3F)); } c = (char)(0x80 | (v & 0x3F)); }
+        else if (v >= 0x80) { if (out && n + 2 < sz) out[n++] = (char)(0xC0 | (v >> 6)); c = (char)(0x80 | (v & 0x3F)); }
+        else c = (char)v; }
     }
     if (out && n + 1 < sz) out[n++] = c;
   }
@@ -1279,7 +1285,9 @@ static const char *jskip(const char *p) {
   if (*p == '"') return jstring(p, NULL, 0);
   if (*p == '{' || *p == '[') {
     char close = *p == '{' ? '}' : ']'; p++;
-    for (;;) { p = jw(p); if (!*p) return p; if (*p == close) return p + 1; if (*p == ',' || *p == ':') { p++; continue; } p = jskip(p); }
+    for (;;) { p = jw(p); if (!*p) return p; if (*p == close) return p + 1; if (*p == ',' || *p == ':') { p++; continue; }
+      if (*p == '}' || *p == ']') return p + 1; /* stray close bracket: end of this container */
+      const char *np = jskip(p); p = np == p ? p + 1 : np; }
   }
   while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != ':') p++;
   return p;

@@ -96,6 +96,11 @@ static void test_ports(uint16_t port) {
   for (int i = 0; i < c2 && i < c; i++) CHECK(same_port(&back[i], &out[i]), "ports json round trip entry %d", i);
   static char js2[16384]; sbus_ports_to_json(g2, p2, ps2, st2, back, c2, js2, sizeof js2);
   CHECK(!strcmp(js, js2), "ports json encodes the same after a round trip");
+  /* hostile JSON must end, not loop; a too small buffer reports -1; \u escapes become UTF-8 */
+  CHECK(sbus_ports_from_json("{\"ports\":[{\"name\":]}]}", &g2, &p2, &ps2, st2, back, SBUS_MAX_PORTS) >= -1, "stray close bracket ends");
+  CHECK(sbus_ports_from_json("{\"ports\":[{\"name\":\"a\\u00b7b\\u20ac\"}]}", &g2, &p2, &ps2, st2, back, SBUS_MAX_PORTS) == 1 &&
+        !strcmp(back[0].name, "a\xc2\xb7" "b\xe2\x82\xac"), "\\u escapes decode to UTF-8");
+  { char tiny[64]; CHECK(sbus_ports_to_json(7, 0, 1, st, out, c, tiny, sizeof tiny) < 0, "ports json too long for the buffer returns -1"); }
   /* paging: long names fill the pages, every page within the limit, nothing lost */
   sbus_port many[40]; char long_name[64]; memset(long_name, 'x', 60); long_name[60] = 0;
   for (int i = 0; i < 40; i++) { many[i] = mkport(i & 1, 1 + i % 9, long_name, long_name, long_name, 0); many[i].name[0] = (char)('A' + i % 26); many[i].name[1] = (char)('a' + i / 26); }

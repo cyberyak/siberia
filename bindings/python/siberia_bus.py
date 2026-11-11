@@ -109,7 +109,7 @@ class Bus:
             yield ev
 
     def peers(self):
-        out = C.create_string_buffer(16384)
+        out = C.create_string_buffer(81920)
         self._l.sbus_peers_json(self._b, out, len(out))
         peers = json.loads(out.value.decode() or "[]")
         for p in peers:
@@ -165,7 +165,7 @@ class Bus:
 
     def peer_ports(self, sender=0):
         """A peer's last complete list as {'generation', 'state', 'ports'}, or None. sender 0 = this app's own."""
-        out = C.create_string_buffer(16384)
+        out = C.create_string_buffer(81920)
         if self._l.sbus_peer_ports_json(self._b, sender, out, len(out)) < 0:
             return None
         o = json.loads(out.value.decode())
