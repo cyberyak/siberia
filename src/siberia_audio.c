@@ -507,6 +507,11 @@ int siberia_audio_connect(const char *name, siberia_audio_reader **out) {
   if (!r->h) goto fail;
   if (r->h->magic != MAGIC || r->h->version != SIBERIA_AUDIO_VERSION) { status = SIBERIA_ERR_VERSION; goto fail; }
   r->frames = r->h->frames; r->channels = r->h->channels; r->blocks = r->h->blocks; r->stride = r->h->stride;
+  /* The header is the publisher's word: hold it to the limits create enforces, so consumers can size buffers from it. */
+  if (r->channels < 1 || r->channels > SIBERIA_AUDIO_CHANNELS_MAX || r->frames < SIBERIA_AUDIO_FRAMES_MIN || r->frames > SIBERIA_AUDIO_FRAMES_MAX ||
+      r->blocks < SIBERIA_AUDIO_BLOCKS_MIN || r->blocks > SIBERIA_AUDIO_BLOCKS_MAX || r->h->sample_rate < 8000 || r->h->sample_rate > 384000 ||
+      r->stride != (uint32_t)((sizeof(slot) + (size_t)r->frames * r->channels * sizeof(float) + CACHE_LINE - 1) / CACHE_LINE * CACHE_LINE) ||
+      r->h->slots_offset != sizeof(prefix)) { status = SIBERIA_ERR_VERSION; goto fail; }
   if (r->h->slots_offset + (size_t)r->stride * r->blocks > r->size || in.connected.reader < 0 || in.connected.reader >= SIBERIA_AUDIO_READERS_MAX) goto fail;
   r->me = &((prefix *)r->h)->readers[in.connected.reader];
   r->late_ns = late_threshold(r->frames, r->h->sample_rate);
@@ -527,6 +532,16 @@ fail:
   siberia_audio_close(r);
   return status;
 }
+
+#ifdef SIBERIA_AUDIO_TEST_YIELD
+/* Test only: lets a test play a publisher that writes a bad header. */
+void siberia_audio_test_header(siberia_audio_publisher *p, const char *field, uint32_t value) {
+  if (!strcmp(field, "channels")) p->h->channels = value;
+  else if (!strcmp(field, "frames")) p->h->frames = value;
+  else if (!strcmp(field, "blocks")) p->h->blocks = value;
+  else if (!strcmp(field, "stride")) p->h->stride = value;
+}
+#endif
 
 void siberia_audio_close(siberia_audio_reader *r) {
   if (!r) return;

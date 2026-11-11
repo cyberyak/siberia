@@ -52,6 +52,7 @@ test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_b
 	build/test_cv
 	build/test_audio
 	build/test_audio_yield stress
+	build/test_audio_yield header
 	build/test_audio_broken expect-tears
 	build/test_deck
 	build/test_stagelinq
@@ -62,6 +63,7 @@ test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_b
 test-audio: build/test_audio build/test_audio_yield build/test_audio_broken
 	build/test_audio
 	build/test_audio_yield stress
+	build/test_audio_yield header
 	build/test_audio_broken expect-tears
 .PHONY: all test test-audio
 build/bench: tools/bench.m build/libsiberia.a
