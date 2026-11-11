@@ -424,6 +424,7 @@ int siberia_audio_read(siberia_audio_reader *r, float *out, uint32_t capacity_fr
   for (int attempt = 0; attempt < RETRIES; attempt++) {
     uint64_t head = atomic_load_explicit(&r->h->head, memory_order_acquire);
     if (!r->cursor) r->cursor = head >= r->blocks ? head - r->blocks + 2 : 1; /* the oldest block that is safe to read */
+    if (!r->first) r->first = r->cursor;
     if (r->cursor > head) return SIBERIA_NO_NEW_FRAME;
     /* Block head + 1 may be rewriting the slot of head + 1 - blocks, so at most blocks - 1 are safe. */
     if (head + 1 - r->cursor >= r->blocks) { r->skipped += head - r->cursor; r->cursor = head; }
@@ -443,7 +444,6 @@ int siberia_audio_read(siberia_audio_reader *r, float *out, uint32_t capacity_fr
     info->time_ns = time_ns;
     info->frames = r->frames;
     info->skipped = r->skipped;
-    if (!r->first) r->first = sequence;
     if (r->last && r->last == sequence - 1 && time_ns > r->last_time && time_ns - r->last_time > r->late_ns) r->total_late++;
     r->last = sequence; r->last_time = time_ns;
     r->total_read++; r->total_skipped += r->skipped;

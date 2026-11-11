@@ -289,32 +289,31 @@ static void *paced_writer(void *arg) {
   }
   return NULL;
 }
+static siberia_audio_reader *steady_reader;
+static long steady_skips;
+static void *steady_thread(void *arg) {
+  (void)arg; float out[FRAMES * CHANNELS]; siberia_audio_block info;
+  while (!atomic_load(&paced_stop)) { if (siberia_audio_read(steady_reader, out, FRAMES, &info) == SIBERIA_OK) steady_skips += (long)info.skipped; else usleep(300); }
+  return NULL;
+}
 static void test_sleeper(void) {
-  char *name = unique(); siberia_audio_reader *steady, *sleeper; siberia_audio_format f = format(); float out[FRAMES * CHANNELS]; siberia_audio_block info; pthread_t w;
-  siberia_audio_create(name, &f, &paced_pub); siberia_audio_connect(name, &steady); siberia_audio_connect(name, &sleeper);
-  atomic_store(&paced_stop, 0); pthread_create(&w, NULL, paced_writer, NULL);
-  long steady_skips = 0, sleeper_before = 0; int slept = 0; uint64_t sleeper_seq = 0, end = siberia_now_ns() + 800000000ull, sleep_at = siberia_now_ns() + 200000000ull;
-  while (siberia_now_ns() < end) {
-    while (siberia_audio_read(steady, out, FRAMES, &info) == SIBERIA_OK) steady_skips += (long)info.skipped;
-    if (!slept && siberia_now_ns() >= sleep_at) {
-      while (siberia_audio_read(sleeper, out, FRAMES, &info) == SIBERIA_OK) sleeper_before += (long)info.skipped;
-      wait_ms(200); slept = 1;
-      while (siberia_audio_read(steady, out, FRAMES, &info) == SIBERIA_OK) steady_skips += (long)info.skipped;
-      EQ(siberia_audio_read(sleeper, out, FRAMES, &info), SIBERIA_OK);
-      sleeper_seq = info.sequence;
-      printf("  after 200 ms asleep: skipped %llu, resumed at block %llu\n", (unsigned long long)info.skipped, (unsigned long long)info.sequence);
-      CHECK(info.skipped > 0); CHECK(!stress_bad(out, info.sequence));
-      siberia_audio_publisher_counts s; siberia_audio_publisher_stats(paced_pub, &s);
-      CHECK(info.sequence + 2 >= s.blocks_written); // the newest block, give or take the ones written meanwhile
-    }
-    usleep(300);
-  }
-  atomic_store(&paced_stop, 1); pthread_join(w, NULL);
-  siberia_audio_counts a, b; siberia_audio_stats(steady, &a); siberia_audio_stats(sleeper, &b);
-  EQ(steady_skips, 0); EQ(a.skipped, 0); EQ(sleeper_before, 0); CHECK(b.skipped > 0); CHECK(sleeper_seq > 0);
+  char *name = unique(); siberia_audio_reader *sleeper; siberia_audio_format f = format(); float out[FRAMES * CHANNELS]; siberia_audio_block info; pthread_t w, s_t;
+  siberia_audio_create(name, &f, &paced_pub); siberia_audio_connect(name, &steady_reader); siberia_audio_connect(name, &sleeper);
+  atomic_store(&paced_stop, 0); steady_skips = 0; pthread_create(&w, NULL, paced_writer, NULL); pthread_create(&s_t, NULL, steady_thread, NULL);
+  long before = 0; uint64_t end = siberia_now_ns() + 200000000ull;
+  while (siberia_now_ns() < end) { if (siberia_audio_read(sleeper, out, FRAMES, &info) == SIBERIA_OK) before += (long)info.skipped; else usleep(300); }
+  wait_ms(200); // the ring holds 170 ms
+  EQ(siberia_audio_read(sleeper, out, FRAMES, &info), SIBERIA_OK);
+  uint64_t resumed = info.sequence, skipped = info.skipped;
   siberia_audio_publisher_counts s; siberia_audio_publisher_stats(paced_pub, &s);
-  CHECK(s.skipped == b.skipped);
-  siberia_audio_close(steady); siberia_audio_close(sleeper); siberia_audio_destroy(paced_pub);
+  printf("  after 200 ms asleep: skipped %llu, resumed at block %llu of %llu written\n", (unsigned long long)skipped, (unsigned long long)resumed, (unsigned long long)s.blocks_written);
+  CHECK(skipped > 0); CHECK(!stress_bad(out, resumed)); CHECK(resumed + 2 >= s.blocks_written - 1 && resumed <= s.blocks_written); // the newest block, give or take a write
+  wait_ms(100);
+  atomic_store(&paced_stop, 1); pthread_join(w, NULL); pthread_join(s_t, NULL);
+  siberia_audio_counts a, b; siberia_audio_stats(steady_reader, &a); siberia_audio_stats(sleeper, &b);
+  EQ(steady_skips, 0); EQ(a.skipped, 0); EQ(before, 0); EQ(b.skipped, skipped);
+  siberia_audio_publisher_stats(paced_pub, &s); EQ(s.skipped, skipped);
+  siberia_audio_close(steady_reader); siberia_audio_close(sleeper); siberia_audio_destroy(paced_pub);
 }
 
 // Late blocks: a gap in time_ns of more than one and a half blocks is counted, by the publisher and by each reader.

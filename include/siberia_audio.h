@@ -48,9 +48,9 @@ typedef struct {
   uint64_t read;            /* blocks returned */
   uint64_t skipped;         /* blocks missed because the reader was a ring behind */
   uint64_t late;            /* blocks read that the publisher wrote late */
-  uint64_t first_sequence;  /* the first block returned; 0 before any */
+  uint64_t first_sequence;  /* the first block this reader was due, where its first read began; 0 before any read */
   uint64_t last_sequence;   /* the newest block returned */
-  uint64_t published;       /* blocks written from first_sequence up to now; read + skipped + still unread */
+  uint64_t published;       /* blocks written from first_sequence up to now: read + skipped + still unread */
 } siberia_audio_counts;
 
 /* One reader as the publisher sees it. */
