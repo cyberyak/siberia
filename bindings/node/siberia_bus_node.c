@@ -37,12 +37,45 @@ static napi_value SenderId(napi_env env, napi_callback_info info) {
   ARGS(1); char s[24]; snprintf(s, sizeof s, "%016llx", (unsigned long long)sbus_sender_id(handle(env, a[0]))); return jstr(env, s);
 }
 static napi_value Poll(napi_env env, napi_callback_info info) { /* (bus, timeoutMs) -> JSON string or null */
-  ARGS(2); sbus_event ev; char js[4096];
+  ARGS(2); sbus_event ev; static char js[6 * SBUS_STATE_MAX_JSON + 4096]; /* a STATE payload can be escaped up to 6x */
   if (!sbus_poll(handle(env, a[0]), &ev, i32(env, a[1]))) return NULL;
-  sbus_event_json(&ev, js, sizeof js); return jstr(env, js);
+  sbus_event_json(&ev, js, sizeof js); sbus_event_free(&ev); return jstr(env, js);
+}
+/* (bus, topic, json) -> revision or -1 (bad topic, not UTF-8, empty or over 64 KB) */
+static napi_value StatePublish(napi_env env, napi_callback_info info) {
+  ARGS(3); char topic[SBUS_STATE_TOPIC_MAX + 2] = ""; size_t tl = 0;
+  napi_get_value_string_utf8(env, a[1], topic, sizeof topic, &tl);
+  if (tl > SBUS_STATE_TOPIC_MAX) return dbl(env, -1);
+  size_t jl = 0; if (napi_get_value_string_utf8(env, a[2], NULL, 0, &jl) != napi_ok || jl < 1 || jl > SBUS_STATE_MAX_JSON) return dbl(env, -1);
+  char *json = malloc(jl + 1); if (!json) return dbl(env, -1);
+  napi_get_value_string_utf8(env, a[2], json, jl + 1, &jl);
+  int r = sbus_state_publish(handle(env, a[0]), topic, json, jl); free(json); return dbl(env, r);
+}
+static napi_value StateSubscribe(napi_env env, napi_callback_info info) { /* (bus, prefix) -> 0 or -1 */
+  ARGS(2); char prefix[SBUS_STATE_TOPIC_MAX + 2] = ""; size_t l = 0;
+  napi_get_value_string_utf8(env, a[1], prefix, sizeof prefix, &l);
+  return dbl(env, l > SBUS_STATE_TOPIC_MAX ? -1 : sbus_state_subscribe(handle(env, a[0]), prefix));
+}
+static napi_value StateGet(napi_env env, napi_callback_info info) { /* (bus, senderHex, topic) -> json string or null */
+  ARGS(3); char topic[SBUS_STATE_TOPIC_MAX + 2] = ""; size_t l = 0; static char js[SBUS_STATE_MAX_JSON + 1];
+  napi_get_value_string_utf8(env, a[2], topic, sizeof topic, &l);
+  if (l > SBUS_STATE_TOPIC_MAX || sbus_state_get(handle(env, a[0]), id64(env, a[1]), topic, js, sizeof js, NULL) < 0) return NULL;
+  return jstr(env, js);
 }
 static napi_value Peers(napi_env env, napi_callback_info info) {
-  ARGS(1); static char js[16384]; sbus_peers_json(handle(env, a[0]), js, sizeof js); return jstr(env, js);
+  ARGS(1); static char js[81920]; sbus_peers_json(handle(env, a[0]), js, sizeof js); return jstr(env, js);
+}
+static napi_value MapTable(napi_env env, napi_callback_info info) { /* (bus) -> JSON of the mapping table */
+  ARGS(1); static char js[262144]; sbus_map_json(handle(env, a[0]), js, sizeof js); return jstr(env, js);
+}
+static napi_value MapOwn(napi_env env, napi_callback_info info) { /* (bus, remoteEdits, generation) -> 0 or -1 (another owner: stay a viewer) */
+  ARGS(3); return dbl(env, sbus_map_own(handle(env, a[0]), i32(env, a[1]), (uint32_t)num(env, a[2])));
+}
+static napi_value MapRemoteEdits(napi_env env, napi_callback_info info) { ARGS(2); sbus_map_remote_edits(handle(env, a[0]), i32(env, a[1])); return NULL; }
+static napi_value MapSet(napi_env env, napi_callback_info info) { /* (bus, ownerHex|"", text) -> seq or -1; the ACK comes as an event */
+  ARGS(3); char own[32] = "", txt[1024] = ""; size_t n;
+  napi_get_value_string_utf8(env, a[1], own, sizeof own, &n); napi_get_value_string_utf8(env, a[2], txt, sizeof txt, &n);
+  return dbl(env, sbus_map_send_text(handle(env, a[0]), strtoull(own, NULL, 16), txt));
 }
 static napi_value Beat(napi_env env, napi_callback_info info) { /* (bus) -> [tempo, beat, phase, bar, beatInBar, playing] or null */
   ARGS(1); sbus_beat bt; sbus *b = handle(env, a[0]);
@@ -78,6 +111,18 @@ static napi_value CueGo(napi_env env, napi_callback_info info) { /* (bus, target
   ARGS(5); char key[64]; str(env, a[2], key, 64);
   return dbl(env, sbus_cue_send(handle(env, a[0]), SBUS_CUE_GO, id64(env, a[1]), key, "", num(env, a[3]), 0, 0, (uint32_t)i32(env, a[4]), 0, 0, 0, 0));
 }
+static napi_value Ports(napi_env env, napi_callback_info info) { /* (bus, '{"ports":[...]}' JSON, state) -> 0 or -1 */
+  ARGS(3); static char js[81920]; char state[64] = ""; sbus_port list[SBUS_MAX_PORTS]; char st[64]; uint32_t g; int pg, pgs;
+  str(env, a[1], js, sizeof js); str(env, a[2], state, sizeof state);
+  int n = sbus_ports_from_json(js, &g, &pg, &pgs, st, list, SBUS_MAX_PORTS);
+  if (n < 0) { napi_throw_error(env, NULL, "ports: not a list of ports"); return NULL; }
+  return dbl(env, sbus_ports(handle(env, a[0]), list, n, state));
+}
+static napi_value PeerPorts(napi_env env, napi_callback_info info) { /* (bus, senderHex) -> JSON string or null */
+  ARGS(2); static char js[81920];
+  if (sbus_peer_ports_json(handle(env, a[0]), id64(env, a[1]), js, sizeof js) < 0) return NULL;
+  return jstr(env, js);
+}
 static napi_value Now(napi_env env, napi_callback_info info) { (void)info; return dbl(env, (double)sbus_now_ns()); }
 
 /* (bus, feed, layout, w, h, format, frameNs, buffer) -> seq or <0. frameNs 0 = now. buffer: Buffer/Uint8Array of w*h entries
@@ -93,9 +138,11 @@ static napi_value SendColours(napi_env env, napi_callback_info info) {
 #define FN(name, f) { name, NULL, f, NULL, NULL, NULL, napi_default, NULL }
 static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor d[] = {
-    FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("beat", Beat),
+    FN("open", Open), FN("close", Close), FN("senderId", SenderId), FN("poll", Poll), FN("peers", Peers), FN("mapTable", MapTable), FN("mapOwn", MapOwn), FN("mapRemoteEdits", MapRemoteEdits), FN("mapSet", MapSet),FN("beat", Beat),
     FN("clockSet", ClockSet), FN("paramAdd", ParamAdd), FN("paramPublish", ParamPublish), FN("paramSet", ParamSet),
     FN("paramSubscribe", ParamSubscribe), FN("peerParam", PeerParam), FN("cueGo", CueGo), FN("nowNs", Now), FN("sendColours", SendColours),
+    FN("ports", Ports), FN("peerPorts", PeerPorts),
+    FN("statePublish", StatePublish), FN("stateSubscribe", StateSubscribe), FN("stateGet", StateGet),
   };
   napi_define_properties(env, exports, sizeof d / sizeof d[0], d);
   return exports;

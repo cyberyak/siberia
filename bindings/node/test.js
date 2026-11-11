@@ -14,6 +14,7 @@ async function master() {
   const b = addon.open(cfg('nodemaster', { clockRank: 2, roles: 1 | 8 | 16 | 64 }));
   addon.paramAdd(b, 'level', 1, 0, 1, 0);
   addon.clockSet(b, 100, 0, 1, 1);
+  addon.ports(b, JSON.stringify({ ports: [{ direction: 'out', kind: 'stream', name: 'main', project: 't', tag: '', status: 'live' }] }), 'Node master · cue 2');
   const end = Date.now() + 10000;
   const px = Buffer.from([255, 0, 0, 200, 0, 0, 255, 100]); // 2 entries, format 0: r g b luma
   let n = 0;
@@ -35,6 +36,17 @@ async function follower() {
     await sleep(50);
   }
   if (!peer) throw new Error('discovery of the node master failed');
+  // PORTS through the wrapper: ports(list) publishes, onPorts(cb) hears the master's list
+  const { Bus } = require('./index.js');
+  const w = Object.create(Bus.prototype); w.addon = addon; w.handle = b; w._ports = [];
+  let heard = null;
+  w.onPorts((sender, info) => { heard = { sender, info }; });
+  w.ports([{ direction: 'in', kind: 'stream', name: 'main', project: 't' }, { direction: 'out', kind: 'universe', name: 'sACN 1' }], 'Node follower');
+  for (let i = 0; i < 60 && !heard; i++) { while (w.poll(0)) {} await sleep(50); }
+  if (!heard || heard.sender !== peer.sender) throw new Error('no PORTS from the node master');
+  if (heard.info.state !== 'Node master · cue 2' || heard.info.ports[0].kind !== 'stream' || heard.info.ports[0].direction !== 'out') throw new Error('ports content: ' + JSON.stringify(heard));
+  const mine = w.peerPorts();
+  if (mine.state !== 'Node follower' || mine.ports.length !== 2 || mine.ports[1].kind !== 'universe') throw new Error('own ports: ' + JSON.stringify(mine));
   let col = null;
   for (let i = 0; i < 100 && !col; i++) {
     let j;

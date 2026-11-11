@@ -64,6 +64,7 @@ Every "fits in one message" count in this spec gives both figures. A sender alwa
 | `0x0106` | `TIME_PONG` | Session | Unicast reply |
 | `0x0107` | `ACK` | Session | Unicast reply to `ACK_REQ` |
 | `0x0108` | `QUERY` | Session | Asks a peer to resend a state message |
+| `0x0109` | `PORTS` | State | After `HELLO`, on change (within 100 ms), on `QUERY` |
 | `0x0201` | `CLOCK` | State | Master 20 Hz, candidates 2 Hz, plus at once on any change |
 | `0x0301` | `PARAM_DESCRIBE` | State | On change, on `QUERY` |
 | `0x0302` | `PARAM_VALUES` | State | While someone subscribes, up to the asked rate |
@@ -75,8 +76,11 @@ Every "fits in one message" count in this spec gives both figures. A sender alwa
 | `0x0502` | `LEVELS` | State | Per audio block or frame |
 | `0x0503` | `ONSET` | Event | Sent twice, unacked |
 | `0x0504` | `DECK` | State | On change and 4 Hz |
+| `0x0601` | `MAP_DESCRIBE` | State | On change, on `QUERY`, 1 Hz while the owner runs |
+| `0x0602` | `MAP_SET` | Event | Always `ACK_REQ` |
+| `0x0603` | `STATE` | State | On change, to a peer that joins, every 3 s, on `QUERY` |
 
-The high byte is the family: `01` session, `02` clock, `03` parameters, `04` cues, `05` feeds. `0xF000` and above are for experiments and are never sent by released builds.
+The high byte is the family: `01` session, `02` clock, `03` parameters, `04` cues, `05` feeds, `06` mappings and named state. `0xF000` and above are for experiments and are never sent by released builds.
 
 ## JSON debug form
 
@@ -117,7 +121,7 @@ All three share one payload, so any of them is enough to learn a peer.
 
 | Offset | Size | Field | Notes |
 |---|---|---|---|
-| 0 | 4 | `roles` | Bits: 0 clock source, 1 clock follower, 2 cue sender, 3 cue receiver, 4 parameter publisher, 5 parameter controller, 6 feed publisher, 7 feed subscriber |
+| 0 | 4 | `roles` | Bits: 0 clock source, 1 clock follower, 2 cue sender, 3 cue receiver, 4 parameter publisher, 5 parameter controller, 6 feed publisher, 7 feed subscriber, 8 mapping owner, 9 mapping viewer |
 | 4 | 4 | `output_latency_us` | Time from "render now" to light leaving the output: display pipeline, DMX frame, fixture. Measured or user-set |
 | 8 | 4 | `input_latency_us` | For sources: time from the event (a CDJ beat, an audio onset) to the message being sent. Already compensated by the sender; for display only |
 | 12 | 1 | `clock_rank` | See Clock model; 0 never master |
@@ -153,9 +157,73 @@ An `ACK` is sent unicast to the sender's `unicast_port`, or into its ring on sha
 | Offset | Size | Field | Notes |
 |---|---|---|---|
 | 0 | 8 | `target` | Who should answer; 0 everyone |
-| 8 | 2 | `type` | `CAPABILITIES`, `PARAM_DESCRIBE`, `CLOCK` or `DECK` |
+| 8 | 2 | `type` | `CAPABILITIES`, `PORTS`, `PARAM_DESCRIBE`, `CLOCK`, `DECK` or `MAP_DESCRIBE` |
 
 The answer is the normal state message, sent the usual way. Answers to the same query within 100 ms are merged into one.
+
+### PORTS `0x0109`
+
+`CAPABILITIES` says what a peer *can* do; `PORTS` says what it is reading and writing right now: the video streams and CV banks it publishes and subscribes to, the bus parameters it controls, the displays, DMX universes, audio, MIDI, OSC and camera devices it has open. Studio's connections map draws it, and Studio's mapper lists every `out` entry as a source and every `in` entry as a destination, so one description serves both. It replaces the CV "status bank" that Studio once planned for the same job.
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | `generation` | Changes whenever the list or any entry's status changes |
+| 4 | 1 | `page` | 0-based |
+| 5 | 1 | `pages` | Total pages for this generation |
+| 6 | 2 | `count` | Entries on this page |
+| 8 | str | `state` | One line about the peer as a whole, for the map's label: the patch or show name and the current cue, `Night set · cue 12`. The same string on every page, so any page is readable alone |
+| … | … | entries | `count` entries, below |
+
+Entry:
+
+| Size | Field | Notes |
+|---|---|---|
+| 1 | `direction` | 0 `in` (the peer reads it), 1 `out` (the peer produces it) |
+| 1 | `kind` | 0 `other`, 1 `stream`, 2 `bank`, 3 `param`, 4 `display`, 5 `universe`, 6 `audio`, 7 `midi`, 8 `osc`, 9 `camera`. A receiver treats a value it doesn't know as `other` and keeps the entry |
+| 1 | `status` | 0 `live`, 1 `stale`, 2 `missing` |
+| 1 | reserved | |
+| str | `name` | What the port is called, per kind below |
+| str | `project` | Project of the Siberia source this port belongs to, as for CV banks; empty for devices |
+| str | `tag` | Window tag of that source; usually empty |
+
+What the strings mean, per kind:
+
+| Kind | `name` | `project`, `tag` | Example |
+|---|---|---|---|
+| `stream` | The Siberia Video stream's name | Its publisher's, so an `in` entry on VRS and an `out` entry on Videomancer with the same three strings are the same stream | `main`, `Night set`, `` |
+| `bank` | The CV bank's name | Its publisher's | `VRS 2`, `Night set`, `` |
+| `param` | The parameter key | Its publisher's | `rack1/scroll1.speed`, `Night set`, `Left wall` |
+| `display` | The display or output window, as the OS names it | Empty | `LG UltraFine 2` |
+| `universe` | The DMX universe, `sACN 1`, `Art-Net 0.0.1`, `Enttec 1` | Empty | `sACN 1` |
+| `audio` | The audio device and channel, `Scarlett 2i2 · 1-2` | Empty | `Scarlett 2i2 · 1-2` |
+| `midi` | The MIDI port's name | Empty | `APC40 mkII` |
+| `osc` | The endpoint, `udp:9000` for a listener, `udp:192.168.1.20:8000` for a destination | Empty | `udp:9000` |
+| `camera` | The capture device's name | Empty | `FaceTime HD Camera` |
+
+A port's identity is `(direction, kind, name, project, tag)`, and a peer lists each one once. Two peers' entries describe **one connection** when a peer's `in` entry and another peer's `out` entry have the same `(kind, name, project, tag)`; that is how `bus-monitor` and Studio's map show who reads whose stream, without either side naming the other's sender id. Device entries (`display` and the rest) have no matching peer: they are the suite's edges, drawn as such.
+
+`status` is what the peer itself sees. For an `in` entry: `live` means data is arriving (a frame or CV within the last 2 s, a MIDI port open); `stale` means it was arriving and has stopped; `missing` means the peer wants it and can't find it (a mapping to a project that isn't open, an unplugged controller). For an `out` entry: `live` means it is being produced; `stale` means it exists but hasn't been written in 2 s (a paused source); `missing` means it is configured but can't be opened (a display that was unplugged, a universe whose interface is gone). A status change is a list change: it bumps `generation` and is sent like any other, so the map and the monitor see a dropped stream within a second.
+
+Sending:
+
+- After `HELLO`, with `CAPABILITIES`, and again on every change, at most once per 100 ms (changes within the window are merged into one new generation). A peer with nothing to describe sends one page with `count` 0 and its `state`.
+- On `QUERY` for `PORTS`, every page.
+- Not periodically. A late joiner learns everyone's ports from the `PRESENCE` answers to its `HELLO`: a peer that answers a newcomer's `HELLO` sends its `PORTS` after its `PRESENCE`. A peer that misses pages sends `QUERY`, as for `PARAM_DESCRIBE`.
+
+Pages are filled up to the payload limit (1168 bytes, or 1152 with a bus key). The header is at most 72 bytes (8 fixed, `state` 1 + 63) and an entry at most 196 (4 fixed, three strings of 1 + 63), so at least 5 entries fit a page even at the limits, and about 30 with ordinary names. Receivers collect pages by `generation` exactly as for `PARAM_DESCRIBE`: a generation counts only once every page is in, and a page from a newer generation discards the half-collected one.
+
+JSON form, one entry on Lights that reads VRS's stream and writes a universe:
+
+```json
+{"v":"1.0","type":"PORTS","flags":[],"from":"0f0e0d0c0b0a0908","seq":41,"t":1000500000000,
+ "generation":7,"page":0,"pages":1,"state":"Night set · cue 12",
+ "ports":[
+  {"direction":"in","kind":"stream","name":"main","project":"Night set","tag":"","status":"live"},
+  {"direction":"in","kind":"midi","name":"APC40 mkII","project":"","tag":"","status":"missing"},
+  {"direction":"out","kind":"universe","name":"sACN 1","project":"","tag":"","status":"live"}]}
+```
+
+`count` is not in the JSON form; it is the length of `ports`. A `kind` byte the library doesn't know is written in JSON as its number (`"kind":23`) and read back as that byte, so the round trip stays exact; the decoded entry reports it as `other`. The library's tests encode and decode an entry of every kind, plus one unknown kind.
 
 ## Clock
 
@@ -400,6 +468,31 @@ One record per player, sent by a DJ bridge.
 
 The tempo master's deck is also what the bridge publishes as `CLOCK`; `DECK` adds the per-player detail for apps that show it or follow a deck that isn't master.
 
+## Named state
+
+### STATE `0x0601`
+
+A small JSON document under a topic, for what is not a float, a cue or a colour: health reports, night logs, port maps. Each sender **retains** the latest value of each of its topics (up to 32) and receivers keep the latest value per `(sender, topic)`. A new `rev` replaces the old value.
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | str | `topic` | 1–63 chars of `A–Z a–z 0–9 . _ -`, dot-separated (`studio.health`), no empty segment |
+| … | 4 | `rev` | `u32`, rises with every publish by this sender; wrap-aware compare |
+| … | 8 | `pub_ns` | `u64`, publish time on the sender's clock |
+| … | 4 | `total` | `u32`, JSON length in bytes over all pages, 1–65536 |
+| … | 1 | `page` | 0-based |
+| … | 1 | `pages` | |
+| … | 2 | `chunk_len` | |
+| … | n | `chunk` | |
+
+**Paging.** The payload is cut into pages of exactly 1000 bytes (the last one is the rest), so a message is always under the 1200-byte limit. Anything over 1000 bytes is paged; 8 KB is 9 pages, the cap is 64 KB (66 pages). A receiver never trusts the page count: `pages` must equal `ceil(total / 1000)`, `page < pages`, `chunk_len` must equal the size that page must have and be what is left of the message, and all pages of one `rev` must repeat the same `total` and `pages`. Anything else is dropped whole. A new `rev` discards a half-built older one; a `rev` that is not newer than the stored value is ignored (duplicate or late). This paging (`rev`, `total`, `page`, `pages`, fixed chunk) is the one `PORTS` and `MAP` should reuse.
+
+**Validation.** The assembled payload must be strict UTF-8 (no overlong forms, no surrogates, nothing above U+10FFFF) and contain no NUL byte, else it is dropped. It is not parsed as JSON by the library; the application does that and treats a parse error as no value. A receiver keeps at most 16 topics per sender and 128 in all (the least recently updated goes first), and forgets a sender's values when it leaves.
+
+**Retain and re-send.** A sender sends all pages when it publishes. It sends every retained topic, unicast, 250 ms after it first hears a peer (so a peer that joins, or comes back after being dropped, has everything well inside 1 s), to anyone who sends `QUERY` for `STATE`, and to everyone every 3 s, which also repairs a lost page. Receivers deduplicate by `rev`.
+
+**Delivery in the reference library.** `sbus_state_subscribe(prefix)` selects topics by prefix (`""` is all); matching values already cached are delivered at once. `sbus_poll` then returns an event with the sender, topic, JSON, revision and publish time; `sbus_state_get` reads the cached latest value without subscribing. In JSON debug form the event is `{"type":"state","sender":"…","topic":"…","json":"…","ts":…,"rev":…}`, where `json` is the payload as a string.
+
 ### Deck model and suite clock
 
 Every DJ bridge (Pro DJ Link, StageLinQ, OS2L, MIDI clock, Link, audio detection) publishes the same `DECK` record, so apps never care which brand a deck is. `include/siberia_deck.h` (`src/siberia_deck.c`) is the reference logic; a bridge feeds it decks and clock sources with timestamps from one monotonic clock and publishes what `sbd_tick` returns as `CLOCK`. A deck's beat at time `t` is `beat + (t - anchor_ns) × track_bpm × pitch / 60`. Cue (`cue_ms`) and phrase (`phrase_beats` left) are optional, 0 when unknown.
@@ -422,6 +515,62 @@ With nothing usable the clock free-runs at its last tempo. The current choice is
 
 Because every tick re-anchors from the previous output, the beat is continuous by construction and the tempo change per tick is bounded; switching the master mid-song costs a short, bounded slew, never a step. `test/test_deck.c` checks this with simulated sources (deck to Link on drop-out, pinned deck 1 to deck 2 with different tempo, pitch and phase).
 
+## Mappings
+
+A mapping connects a source (a parameter, CV, feed or cue of one app) to a destination (a parameter or CV of another) with a gain, a centre and a range. Mappings live in the mixing console (Studio); every other app only displays them, and asks the console to change them. Both ends are named by identity (kind, project, tag, key), never by sender id, so a mapping survives restarts of either end.
+
+**One owner.** Exactly one peer on a bus has role bit 8 (mapping owner) in `CAPABILITIES`; viewers set bit 9. A peer that wants to own mappings and hears another owner's `CAPABILITIES` stays a viewer and shows "mapping owned by <name>". Two owners that start together settle it by the lower sender id keeping the role.
+
+### MAP_DESCRIBE `0x0601`
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | `generation` | Increases on every change to the table (wrapping compare) |
+| 4 | 1 | `page` | 0-based |
+| 5 | 1 | `pages` | Total pages for this generation; an empty table is one page with `count` 0 |
+| 6 | 2 | `count` | Entries on this page |
+| 8 | ... | entries | `count` entries, below, in ascending `id` |
+
+Entry:
+
+| Size | Field | Notes |
+|---|---|---|
+| 4 | `id` | Stable while the owner runs |
+| 1 | `state` | 0 live, 1 away (an end is not on the bus), 2 hidden (owner's choice), 3 removed (shown until the next compaction) |
+| 1 | `enabled` | Bit 0 |
+| 1 | `when_lost` | 0 hold, 1 centre, 2 zero |
+| 1 | reserved | |
+| 4 | `gain` | `f32` |
+| 4 | `centre` | `f32` |
+| 4 | `range` | `f32` |
+| 4 | `smooth_ms` | `u32` |
+| ... | `src`, `dst` | Identities, below |
+
+Identity: `kind` `u8` (0 parameter, 1 CV, 2 feed or stream, 3 cue), then strings `project` (at most 63), `tag` (at most 63) and `key` (stream name for feeds, at most 47).
+
+An entry is at most 378 bytes (24 + 2 x (1 + 64 + 64 + 48)), so every entry fits a page. Pages are filled greedily up to the payload limit (1168 bytes, or 1152 with a bus key). A viewer keeps a generation only once it has every page; a page from a newer generation discards a half-collected one, and a page from an older one is ignored. The owner sends all pages when the table changes, on `QUERY`, and once a second while it runs (a page a second is enough to repair loss), spaced so they do not burst. At most 255 pages and 512 mappings.
+
+### MAP_SET `0x0602`
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 8 | `target` | Owner's sender id |
+| 8 | 4 | `generation` | The generation the sender saw; 0 if unknown |
+| 12 | 4 | `id` | Mapping id; 0 for add |
+| 16 | 1 | `op` | 0 add, 1 change, 2 remove, 3 enable (uses only `enabled`) |
+| 17 | 1 | `enabled` | |
+| 18 | 1 | `when_lost` | |
+| 19 | 1 | reserved | |
+| 20 | 12 | `gain`, `centre`, `range` | `f32` each |
+| 32 | 4 | `smooth_ms` | |
+| 36 | ... | `src`, `dst` | Identities, always sent, so a stale `id` or `generation` still lands by identity |
+
+Always `ACK_REQ`, retried like cues. The owner answers with `ACK`: 1 done (the next `MAP_DESCRIBE` carries the change, with a new generation), 2 unknown mapping (change, remove or enable of something that is not there), 3 refused (the user turned off remote edits in the console, or the table is full), 5 malformed. A resend of an applied set gets the same status and changes nothing. A viewer sends `MAP_SET` unicast to the owner, which acks within 20 ms on the same Mac and sends the new `MAP_DESCRIBE` at once.
+
+### Owner restart
+
+When the owner's `BYE` or 3.5 s of silence is seen, viewers mark every entry "owner away" and keep showing the table. When the owner's `HELLO` arrives it sends `MAP_DESCRIBE` for its new generation within 1 s, and viewers replace the table. A restarted owner starts at a generation above any it published before (it persists the last one, or uses the wall clock in seconds), so viewers never mistake the new table for an old one.
+
 ## Transports
 
 ### Shared memory, on one Mac
@@ -437,7 +586,7 @@ Peers on one Mac talk through shared memory and Mach, reusing Siberia's setup so
 | Part | Size | Contents |
 |---|---|---|
 | Header | 128 B | `magic` `SBUSSHM1`, `version`, `closed`, `sender`, `host_id`, pid, name |
-| State slots | 32 × 2 KB | One per state message the peer publishes (its `CLOCK`, `CAPABILITIES`, each `COLOURS` feed, …). Each slot: a `u32` generation, made odd during a write and even after, as a CV catalogue; then `length` and the encoded message |
+| State slots | 32 × 2 KB | One per state message the peer publishes (its `CLOCK`, `CAPABILITIES`, each page of `PORTS`, each `COLOURS` feed, …). Each slot: a `u32` generation, made odd during a write and even after, as a CV catalogue; then `length` and the encoded message |
 | Event rings | 8 × 16 KB | One single-producer, single-consumer ring per connected reader, holding whole encoded messages for that reader: cues, sets, acks, onsets |
 | Readers | 8 × 128 B | One per reader, own cache line: sender id, ring read position, which state slots it wants |
 
@@ -461,7 +610,8 @@ The bytes in slots and rings are the same messages as on UDP, so a bridge forwar
 | Kind | Messages | Order | Loss |
 |---|---|---|---|
 | Latest wins | `CLOCK`, `PRESENCE`, `CAPABILITIES`, `PARAM_VALUES`, `COLOURS`, `LEVELS`, `DECK` | Receiver keeps the newest `seq` per (sender, type, feed or key) and drops anything older | Ignored: the next one replaces it. `CLOCK` is re-anchored, so a gap costs nothing |
-| Paged state | `PARAM_DESCRIBE` | By `generation` and `page` | Missing pages after 500 ms: `QUERY` |
+| Paged state | `PORTS`, `PARAM_DESCRIBE` | By `generation` and `page` | Missing pages after 500 ms: `QUERY` |
+| Retained state | `STATE` | By `rev` per (sender, topic) | Re-sent on join, on `QUERY`, and every 3 s |
 | Lease | `PARAM_SUBSCRIBE` | Newest wins | Renewed every 2 s, lapses at 5 s, so two losses in a row are fine |
 | Newest-wins events | `PARAM_SET` (continuous) | Newest `seq` per (sender, key) wins | Ignored: the user's next move resends |
 | Acknowledged events | `CUE_GO`, `SCENE_GO`, `PARAM_SET` (discrete) | Applied in arrival order; timing comes from `at_beat`/`at_ns`, not order | Resent until `ACK`, deduplicated by `(sender, seq)` |
@@ -534,7 +684,7 @@ This is use case 3 below, on the same clock as the CLOCK example (all three peer
 
 ### 1. VRS drives Lights' colours from video
 
-1. VRS 2 and Lights start, exchange `HELLO` and `CAPABILITIES`: VRS has role "feed publisher", Lights "feed subscriber". On one Mac they connect through shared memory; on two Macs they use multicast.
+1. VRS 2 and Lights start, exchange `HELLO`, `CAPABILITIES` and `PORTS`: VRS has role "feed publisher", Lights "feed subscriber". On one Mac they connect through shared memory; on two Macs they use multicast. Studio's map draws VRS's `out` stream `main` and Lights' `in` entry for it as one line, and Lights' `sACN 1` universe as an edge.
 2. VRS samples its output each frame into a 16 × 1 strip (left to right across the screen) and writes `COLOURS` with `layout` strip, `feed` `main`, and `frame_ns` = the display time of that frame (from the display link, plus VRS's output latency).
 3. Lights maps zone 1 to the left truss and so on. For each DMX frame it uses the newest `COLOURS` whose `frame_ns`, converted to local time, is not later than `now + Lights' output latency`, so the fixtures change colour as the matching picture appears, not before.
 4. A lost or late message just means Lights keeps the previous colours for one frame. Nothing queues.
