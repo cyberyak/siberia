@@ -169,7 +169,7 @@ The answer is the normal state message, sent the usual way. Answers to the same 
 | 24 | 4 | `timeline` | `u32`, +1 whenever the beat jumps rather than flows (a new track, a reset, a new master that doesn't continue phase) |
 | 28 | 1 | `beats_per_bar` | Usually 4 |
 | 29 | 1 | `flags` | Bit 0 playing, bit 1 master, bit 2 candidate, bit 3 pinned by the user |
-| 30 | 1 | `source` | 0 internal, 1 Ableton Link, 2 Pro DJ Link (CDJ), 3 MIDI clock, 4 OSC, 5 audio beat tracking, 6 DJ software, 255 other |
+| 30 | 1 | `source` | 0 internal, 1 Ableton Link, 2 Pro DJ Link (CDJ), 3 MIDI clock, 4 OSC, 5 audio beat tracking, 6 DJ software, 7 Denon StageLinQ, 255 other |
 | 31 | 1 | `rank` | Election rank, below |
 | 32 | 4 | `pin_seq` | `u32`. 0 when not pinned. When the user pins this peer, it sets `pin_seq` to one more than the highest `pin_seq` it has heard on the bus; see Choosing the master |
 | 36 | str | `source_name` | `CDJ-2`, `Live`, `Rekordbox`, or empty |
@@ -399,6 +399,28 @@ One record per player, sent by a DJ bridge.
 | … | str | `musical_key` | `8A`, `F# minor` |
 
 The tempo master's deck is also what the bridge publishes as `CLOCK`; `DECK` adds the per-player detail for apps that show it or follow a deck that isn't master.
+
+### Deck model and suite clock
+
+Every DJ bridge (Pro DJ Link, StageLinQ, OS2L, MIDI clock, Link, audio detection) publishes the same `DECK` record, so apps never care which brand a deck is. `include/siberia_deck.h` (`src/siberia_deck.c`) is the reference logic; a bridge feeds it decks and clock sources with timestamps from one monotonic clock and publishes what `sbd_tick` returns as `CLOCK`. A deck's beat at time `t` is `beat + (t - anchor_ns) × track_bpm × pitch / 60`. Cue (`cue_ms`) and phrase (`phrase_beats` left) are optional, 0 when unknown.
+
+**Which source drives the clock**, in order; the first that is *usable* (heard within 500 ms and playing) wins:
+
+1. A **manual pick** (`pin`: a source kind, or a specific deck).
+2. The deck flagged **tempo master**.
+3. A deck that is **on air** and playing (lowest player number; the current deck stays among equals).
+4. **Ableton Link**, 5. **MIDI clock**, 6. **audio detection**, 7. the internal clock.
+
+With nothing usable the clock free-runs at its last tempo. The current choice is re-evaluated every tick, so a deck dropping out falls to the next rule without anyone intervening.
+
+**Smooth hand-over.** The output clock is never set to a new source's phase or tempo; it is steered toward it:
+
+- *Tempo* glides toward the new source at no more than 8 BPM per second.
+- *Phase* error is taken modulo one beat, so beat grids that are merely offset converge instead of jumping. It is removed by nudging the tempo by at most 2% of a beat per beat (a gain of 4/s below that limit).
+- *Bar position* is adopted only when the new source knows its downbeat (`has_downbeat`): the whole-beat difference is added once and `timeline` is raised, as for any jump. Sources without downbeat information (MIDI clock, Link, audio detection) keep the current bar position and never raise `timeline`.
+- While converging, the output reports `handing_over`; the first source ever heard is adopted outright with a `timeline` raise.
+
+Because every tick re-anchors from the previous output, the beat is continuous by construction and the tempo change per tick is bounded; switching the master mid-song costs a short, bounded slew, never a step. `test/test_deck.c` checks this with simulated sources (deck to Link on drop-out, pinned deck 1 to deck 2 with different tempo, pitch and phase).
 
 ## Transports
 
