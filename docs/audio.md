@@ -1,8 +1,8 @@
-# Siberia Audio (draft 0)
+# Siberia Audio (draft 1)
 
 Live audio between apps on one Mac: one publisher writes blocks of samples, a reader in another process reads every one in order. Code: [`include/siberia_audio.h`](../include/siberia_audio.h), [`src/siberia_audio.c`](../src/siberia_audio.c). Tests: [`test/test_audio.c`](../test/test_audio.c).
 
-Draft 0 covers one publisher and one reader. The reader table already holds up to 8, because a reader's cursor is private and the publisher never looks at it, but many readers, dropout statistics and stress tests belong to later work.
+Draft 1 holds up to 8 readers (`SIBERIA_MAX_SUBSCRIBERS`, the same limit as video), each at its own pace; counts every dropout; and is tested under stress with a publisher that never waits.
 
 ## Terms
 
@@ -21,7 +21,7 @@ Names, claiming and crash take-over are the same as for video streams ([`protoco
 
 ## Layout
 
-One shared block, page aligned. All fields are written by the publisher except `readers[].pid`.
+One shared block, page aligned. All fields are written by the publisher except each reader's own counters in `readers[]`.
 
 | Field | Written by | Meaning |
 | --- | --- | --- |
@@ -29,10 +29,28 @@ One shared block, page aligned. All fields are written by the publisher except `
 | `closed` | publisher | Set by `destroy` |
 | `sample_rate`, `channels`, `frames`, `blocks`, `stride`, `slots_offset` | publisher, once | The format and where the slots start |
 | `head` (own cache line) | publisher, per block | Sequence of the newest complete block |
-| `readers[8].pid` | publisher on connect and disconnect | 0 when free; counted by `siberia_audio_readers` |
+| `late` (own cache line) | publisher | Blocks written late (see Statistics) |
+| `readers[8]` | one 128-byte cache line each | `pid`: publisher, on connect and disconnect, 0 when free (counted by `siberia_audio_readers`); `cursor`, `last_read_ns`, `read`, `skipped`, `late`: the reader, after each read, zeroed by the publisher on connect |
 | slot `seq` | publisher | 0 while the slot is rewritten, else the block's sequence |
 | slot `time_ns` | publisher | `siberia_now_ns` time of the block's first frame |
 | slot samples | publisher | `frames * channels` floats; a slot is `stride` bytes, a multiple of 128 |
+
+## Readers
+
+The reader table has `SIBERIA_MAX_SUBSCRIBERS` (8) entries. The publisher hands out a free entry when a reader connects; the ninth gets `SIBERIA_ERR_FULL`. A reader's cursor is private and the publisher never looks at it, so one slow reader costs the others and the publisher nothing. Each entry owns a cache line, so readers do not slow each other by writing their counters.
+
+Each reader gives the publisher a token port, and the publisher asks for a dead-name notification on it. When the reader closes or is killed with `kill -9`, the kernel destroys the port, the notification arrives and the publisher frees the entry. When the publisher closes or dies, each reader sees its own notification (or the `closed` flag) and every read returns `SIBERIA_CLOSED`.
+
+## Statistics
+
+Every drop is counted, by reader:
+
+- **read:** blocks returned.
+- **skipped:** blocks missed because the reader fell a whole ring behind. A read that follows a jump reports them in `info.skipped`; the total is kept. A reader that has not read since connecting counts from block 1, or from the oldest safe block of a ring that has wrapped.
+- **late:** blocks the publisher wrote late. A block is late when its `time_ns` is more than 1.5 block durations after the block before it (one block is the normal step, and the half allows for rounding). The publisher counts this for every block it writes; a reader counts it for the blocks it reads that follow their predecessor directly.
+- `first_sequence` is where the reader's first read began, `last_sequence` the newest block returned, and `published` the blocks written since `first_sequence`. So `read + skipped + unread == published`, and once the reader has caught up, `read + skipped == published`.
+
+`siberia_audio_stats(reader, &counts)` returns a reader's own. `siberia_audio_publisher_stats(publisher, &counts)` returns the blocks written, the late blocks, and for each connected reader its pid, cursor, time of last read, and counts, with the sums of read and skipped. It only reads shared memory.
 
 ## Rules
 
@@ -69,6 +87,32 @@ The same idea as the claim in [`protocol.md`](protocol.md): the reader announces
 
 `pages(sizeof(prefix) + blocks * stride)`. The defaults (2 channels, 128 frames, 64 blocks) use about 66 KB and hold 170 ms; the largest (8 channels, 1024 frames, 1024 blocks) use 32 MB.
 
-## Not in draft 0
+## Tests
 
-More than one reader tested under load, dropout counts, resampling, formats other than float32, bindings, and network transport.
+`make test-audio` runs `build/test_audio`, then the stress run on two more builds, following the video and CV pattern:
+
+- `build/test_audio_yield`: the race widened (the reader calls `sched_yield` between copying a block and rechecking it). The stress run must still show no torn block.
+- `build/test_audio_broken`: the same, with the recheck removed. The run must find torn blocks, or the check proves nothing (`expect-tears`).
+
+The stress run: a publisher thread writes as fast as it can for 3 s (no pacing, no waiting). Three reader processes check every block against a pattern computed from its sequence; one of them sleeps 200 ms after every 300 ms of reading. A fourth reader is killed with `kill -9` in the middle. A reader passes when no block is torn, every sequence gap equals the `skipped` it was told, and `read + skipped` equals the blocks published since its first.
+
+Other tests: eight readers at different paces and the ninth refused; a killed reader's slot freed and reused; a reader asleep for 200 ms resumes at the newest block while a steady reader sees no skips; late blocks counted; a flooding publisher in another process killed with `kill -9` while a reader checks every block.
+
+## Results
+
+Measured on one Mac with `make test-audio` (the numbers move run to run):
+
+| Check | Result |
+| --- | --- |
+| 3 s stress, 3 readers, publisher unpaced | about 6.4 million blocks written (2.1 million a second); 0 torn blocks, 0 unexplained gaps; `read + skipped` equals published for every reader |
+| Reader that sleeps in bursts | about 0.5 million read, the rest skipped and counted; the others never stall the publisher |
+| Yield build | 0 torn blocks over 9.6 million blocks |
+| Broken build (no recheck) | 3, 13 and 10 torn blocks for the three readers, so the check catches a missing recheck |
+| Reader killed with `kill -9` | slot free and reusable within 1 ms (limit 1 s) |
+| Reader asleep 200 ms, paced 48 kHz publisher | resumes at the newest block with about 76 skipped; the steady reader skipped 0 |
+| Publisher killed with `kill -9` under full-speed writing | `SIBERIA_CLOSED` after 1 to 2 ms, 0 torn blocks in 1.1 million |
+| Late blocks in the stress run | 6 to 8 per reader (preemption of the publisher thread over 4 ms) |
+
+## Not yet
+
+Resampling, formats other than float32, bindings, tools, and network transport. The publisher never waits for a reader.
