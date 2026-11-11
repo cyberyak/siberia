@@ -1,5 +1,5 @@
 // The OSC and MIDI bridge for Siberia Bus. Design: docs/bridge.md.
-//   bus-bridge --map file [--osc-listen port] [--osc-send host:port] [--midi] [--learn "param app key [lo hi]"]
+//   bus-bridge --map file [--osc-listen [host:]port] [--osc-send host:port] [--midi] [--learn "param app key [lo hi]"]
 //              [--save] [--name n] [--app id] [--iface ip] [--bus-port p] [--secs n]
 // OSC arrives on --osc-listen (UDP) and leaves for --osc-send. --midi makes a CoreMIDI virtual source and
 // destination named "Siberia Bridge" that other software connects to. Rules come from --map; with --save,
@@ -7,6 +7,7 @@
 // `learn cue <app> <key>` arm learn while running. The bridge shows on the bus as app `bridge.io`
 // (or --app) with its counters as parameters, so bus-monitor lists it.
 #include "siberia_bridge.h"
+#include "osc_listen.h"
 #include <CoreMIDI/CoreMIDI.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -73,19 +74,13 @@ static int open_send(const char *target) {
   return out_sock < 0 ? -1 : 0;
 }
 
-static int open_listen(int port) {
-  struct sockaddr_in a = { 0 };
-  a.sin_family = AF_INET;
-  a.sin_port = htons((uint16_t)port);
-  a.sin_addr.s_addr = htonl(INADDR_ANY);
-  in_sock = socket(AF_INET, SOCK_DGRAM, 0);
-  if (in_sock < 0 || bind(in_sock, (struct sockaddr *)&a, sizeof a)) return -1;
-  fcntl(in_sock, F_SETFL, O_NONBLOCK);
-  return 0;
+static int open_listen(const char *spec) {
+  in_sock = osc_listen_open(spec);
+  return in_sock < 0 ? -1 : 0;
 }
 
 static void usage(void) {
-  fprintf(stderr, "usage: bus-bridge --map file [--osc-listen port] [--osc-send host:port] [--midi] [--learn spec] [--save]\n"
+  fprintf(stderr, "usage: bus-bridge --map file [--osc-listen [host:]port] [--osc-send host:port] [--midi] [--learn spec] [--save]\n"
                   "                  [--name n] [--app id] [--iface ip] [--bus-port p] [--secs n]\n");
 }
 
@@ -97,12 +92,13 @@ static void arm_learn(const char *spec) {
 
 int main(int argc, char **argv) {
   const char *map = NULL, *send_to = NULL, *learn = NULL, *name = "Bridge", *app = "bridge.io", *iface = NULL;
-  int listen_port = 0, use_midi = 0, save = 0, bus_port = 0;
+  const char *listen_spec = NULL;
+  int use_midi = 0, save = 0, bus_port = 0;
   double secs = 0;
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(a, "--map") && v) { map = v; i++; }
-    else if (!strcmp(a, "--osc-listen") && v) { listen_port = atoi(v); i++; }
+    else if (!strcmp(a, "--osc-listen") && v) { listen_spec = v; i++; }
     else if (!strcmp(a, "--osc-send") && v) { send_to = v; i++; }
     else if (!strcmp(a, "--midi")) use_midi = 1;
     else if (!strcmp(a, "--learn") && v) { learn = v; i++; }
@@ -114,7 +110,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--secs") && v) { secs = atof(v); i++; }
     else { usage(); return 1; }
   }
-  if (!listen_port && !send_to && !use_midi) { fprintf(stderr, "bus-bridge needs --osc-listen, --osc-send or --midi\n"); usage(); return 1; }
+  if (!listen_spec && !send_to && !use_midi) { fprintf(stderr, "bus-bridge needs --osc-listen, --osc-send or --midi\n"); usage(); return 1; }
   if (save && !map) { fprintf(stderr, "--save needs --map\n"); return 1; }
 
   sbus_config cfg = { .app = app, .name = name, .project = "", .tag = "", .iface = iface, .port = (uint16_t)bus_port,
@@ -129,9 +125,9 @@ int main(int argc, char **argv) {
     sbr_set_osc_out(bridge, osc_send, NULL);
     fprintf(stderr, "OSC out to %s\n", send_to);
   }
-  if (listen_port) {
-    if (open_listen(listen_port)) { fprintf(stderr, "can't listen on port %d: %s\n", listen_port, strerror(errno)); return 2; }
-    fprintf(stderr, "OSC in on %d\n", listen_port);
+  if (listen_spec) {
+    if (open_listen(listen_spec)) { fprintf(stderr, "can't listen on %s: %s\n", listen_spec, strerror(errno)); return 2; }
+    fprintf(stderr, "OSC in on %s (LAN sources only)\n", listen_spec);
   }
   if (use_midi) {
     if (MIDIClientCreate(CFSTR("Siberia Bridge"), NULL, NULL, &client) || MIDISourceCreate(client, CFSTR("Siberia Bridge"), &midi_src) ||
@@ -151,7 +147,7 @@ int main(int argc, char **argv) {
     if (in_sock >= 0) {
       uint8_t buf[65536];
       ssize_t n;
-      while ((n = recv(in_sock, buf, sizeof buf, 0)) > 0) sbr_osc_in(bridge, buf, (size_t)n);
+      while ((n = osc_recv_lan(in_sock, buf, sizeof buf)) >= 0) if (n > 0) sbr_osc_in(bridge, buf, (size_t)n);
     }
     if (stdin_open) {
       ssize_t n = read(0, inbuf + inlen, sizeof inbuf - inlen - 1);

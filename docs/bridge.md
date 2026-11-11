@@ -12,11 +12,13 @@ build/bus-bridge --map bridge.map --osc-listen 9000 --osc-send 127.0.0.1:9001 --
 | Option | |
 |---|---|
 | `--map file` | Mapping file (below). Missing file is fine when `--save` will create it |
-| `--osc-listen port` / `--osc-send host:port` | OSC over UDP in / out |
+| `--osc-listen [host:]port` / `--osc-send host:port` | OSC over UDP in / out. With a host (an interface address, e.g. the `--iface` one) the listener binds only that address; with none it binds all interfaces |
 | `--midi` | CoreMIDI virtual source and destination named "Siberia Bridge" |
 | `--learn "param app key [lo hi]"` | Arm learn at start (also on stdin: `learn param vrs layer1.opacity`) |
 | `--save` | Append learned rules to the mapping file |
 | `--name`, `--app`, `--iface`, `--bus-port`, `--secs` | Bus peer name and app id, multicast interface, test port, run time |
+
+**LAN only.** The OSC listener (here and `cv-osc --listen [host:]port`) drops datagrams whose source is not loopback or a private address (10/8, 172.16/12, 192.168/16, 169.254/16), the same rule the bus applies, because an OSC message becomes a trusted `PARAM_SET` / `CUE_GO`. On a public network bind one interface with `host:port`.
 
 ## Mapping file
 
