@@ -1,7 +1,7 @@
 CC = clang
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -Iinclude
 FRAMEWORKS = -framework CoreFoundation -framework IOSurface
-all: build/libsiberia.a build/test_siberia build/test_cv build/test_deck build/test_stagelinq build/stagelinq build/bench build/pattern build/cv build/cv-osc
+all: build/libsiberia.a build/test_siberia build/test_cv build/test_deck build/test_stagelinq build/test_map build/stagelinq build/bench build/pattern build/cv build/cv-osc
 build:
 	mkdir -p build
 build/siberia.o: src/siberia.c include/siberia.h src/internal.h | build
@@ -14,7 +14,9 @@ build/siberia_stagelinq.o: src/siberia_stagelinq.c include/siberia_stagelinq.h i
 	$(CC) $(CFLAGS) -c $< -o $@
 build/siberia_stagelinq_io.o: src/siberia_stagelinq_io.c include/siberia_stagelinq.h include/siberia_deck.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
-build/libsiberia.a: build/siberia.o build/siberia_cv.o build/siberia_deck.o build/siberia_stagelinq.o build/siberia_stagelinq_io.o
+build/siberia_map.o: src/siberia_map.c include/siberia_map.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+build/libsiberia.a: build/siberia.o build/siberia_cv.o build/siberia_deck.o build/siberia_stagelinq.o build/siberia_stagelinq_io.o build/siberia_map.o
 	libtool -static -o $@ $^
 build/test_siberia: test/test_siberia.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -o $@
@@ -30,6 +32,8 @@ build/test_deck: test/test_deck.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a $(FRAMEWORKS) -lm -o $@
 build/test_stagelinq: test/test_stagelinq.c build/libsiberia.a
 	$(CC) $(CFLAGS) $< build/libsiberia.a -lm -o $@
+build/test_map: test/test_map.c build/libsiberia.a
+	$(CC) $(CFLAGS) $< build/libsiberia.a -o $@
 build/stagelinq: tools/stagelinq.c build/libsiberia.a
 	$(CC) $(CFLAGS) tools/stagelinq.c build/libsiberia.a -lm -o $@
 build/test_cv_yield: $(CV_SOURCES) | build
@@ -43,6 +47,7 @@ test: all build/test_yield build/test_broken build/test_cv_yield build/test_cv_b
 	build/test_cv
 	build/test_deck
 	build/test_stagelinq
+	build/test_map
 	build/test_cv_yield stress
 	build/test_cv_broken expect-tears
 	test/test_cv_osc.sh
