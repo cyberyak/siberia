@@ -98,6 +98,24 @@ build/cv pub "CV demo"
 build/cv watch "CV demo"
 ```
 
+To try audio by hand (the `audio` tool, see [`docs/audio.md`](docs/audio.md)):
+
+```bash
+build/audio pub "Tone" --tone 440
+```
+
+```bash
+build/audio watch "Tone"
+```
+
+```bash
+build/audio play "Tone"
+```
+
+```bash
+build/audio list
+```
+
 To test the Electron binding under plain Node:
 
 ```bash
@@ -112,7 +130,7 @@ make test-binding
 - [`include/siberia_audio.h`](include/siberia_audio.h), [`src/siberia_audio.c`](src/siberia_audio.c): audio, float32 blocks in a shared ring, read in order by another process. Design: [`docs/audio.md`](docs/audio.md). Test: [`test/test_audio.c`](test/test_audio.c).
 - [`bindings/electron/`](bindings/electron/README.md): the Electron binding.
 - [`test/`](test/): the multi-process tests.
-- [`tools/`](tools/): the Metal benchmark, a pattern tool that checks streams from outside, the `cv` tool for CV banks, and `cv-osc`, the OSC bridge.
+- [`tools/`](tools/): the Metal benchmark, a pattern tool that checks streams from outside, the `cv` tool for CV banks, the `audio` tool (list, pub, watch, play), and `cv-osc`, the OSC bridge.
 - [`docs/protocol.md`](docs/protocol.md): the draft protocol.
 - [`experiments/electron-test/`](experiments/electron-test/): the Electron test. It needs its own Node in `.tools` and is set up by hand.
 

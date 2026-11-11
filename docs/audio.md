@@ -28,6 +28,7 @@ One shared block, page aligned. All fields are written by the publisher except e
 | `magic`, `version` | publisher, once | Rejects a mismatched library |
 | `closed` | publisher | Set by `destroy` |
 | `sample_rate`, `channels`, `frames`, `blocks`, `stride`, `slots_offset` | publisher, once | The format and where the slots start |
+| `generation`, `ready`, `project`, `tag`, `layout` | publisher | Identity (see Identity); the text is read under the `generation` counter, odd while it is edited |
 | `head` (own cache line) | publisher, per block | Sequence of the newest complete block |
 | `late` (own cache line) | publisher | Blocks written late (see Statistics) |
 | `readers[8]` | one 128-byte cache line each | `pid`: publisher, on connect and disconnect, 0 when free (counted by `siberia_audio_readers`); `cursor`, `last_read_ns`, `read`, `skipped`, `late`: the reader, after each read, zeroed by the publisher on connect |
@@ -83,6 +84,44 @@ The same idea as the claim in [`protocol.md`](protocol.md): the reader announces
 - The publisher never reads reader state, so a slow, stuck or dead reader cannot delay it. This is what lets audio-thread writes be wait-free.
 - Each sample copy is a plain `memcpy` that may race with a rewrite, and the recheck discards the result when it does. This is the usual sequence-lock pattern; on arm64 and x86-64 the fences above order it correctly.
 
+## Identity
+
+A stream says who owns it with the same fields as a CV bank ([`cv.md`](cv.md)), plus its channel layout:
+
+- **project** and **tag:** `siberia_audio_project(p, "Night set", NULL, tag_out)`. A new stream's project is its own name and its tag is empty. When another stream already has the project with no tag, an empty tag request takes the lowest free number from 2: the second publisher of a project gets tag `"2"`, a third `"3"`. An explicit tag is used as given. Setting the project clears `ready`.
+- **ready:** false from `create` until the publisher calls `siberia_audio_ready`.
+- **pid:** the publisher's.
+- **layout:** `mono`, `stereo`, `quad` and `7.1` are the defaults for 1, 2, 4 and 8 channels (other counts read `"N ch"`). `siberia_audio_layout(p, "Kick,Snare,Hat,Room")` gives custom names, one per channel, separated by commas (up to 95 characters).
+
+The fields live in the shared header (text under a sequence-lock counter, `generation`, for `siberia_audio_reader_stream`) and in the registry entry, which is rewritten atomically whenever they change and whenever a reader connects or leaves:
+
+```
+<pid> <service>
+<ready>
+<project>
+<tag>
+<layout>
+<rate> <channels> <frames per block> <blocks> <readers>
+```
+
+`siberia_audio_list(out, max)` reads the entries without connecting, and returns a `siberia_audio_stream_info` for each: name, project, tag, layout, pid, ready, rate, channels, block size, ring size and readers. The identity calls are for the app's control thread, not the audio thread; `siberia_audio_write` is unchanged.
+
+## The `audio` tool
+
+`make build/audio` (also in `make`). It is the audio counterpart of `build/cv`.
+
+```bash
+build/audio list
+build/audio pub "Tone" --tone 440 --channels 2 --block 128 [--noise] [--project "Night set" [--tag 2]] [--layout "L,R"] [--secs 60]
+build/audio watch "Tone" [--secs 60]
+build/audio play "Tone" [--secs 60]
+```
+
+- `list`: every audio stream with project, tag, ready (or loading), pid, channels, layout, rate, block size and readers; `no audio streams` when none run.
+- `pub`: a sine (default 440 Hz, 0.2 amplitude, the same on every channel) or white noise. Block `n` is due at `start + n * block duration` on a timer; blocks that are overdue after a sleep are written at once, so the average rate is exact. Its `time_ns` is the due time.
+- `watch`: once a second prints peak/RMS in dB per channel (named from the layout), the measured block and frame rate, readers, skipped and late blocks. It drains the ring first, so the rate counts from connecting. At the end it prints a summary with the overall frame rate. It exits when the publisher closes.
+- `play`: plays the stream on the default output through an `AudioUnit` (`kAudioUnitSubType_DefaultOutput`). The output is stereo at the stream's rate: mono goes to both sides, more channels are mixed (even to the left, odd to the right). The render callback reads blocks directly (no locks, no allocation). If the output falls more than 6 blocks behind the publisher, the oldest are dropped (`resyncs`); if no block is ready it writes silence (`underruns`). It prints the output level, callbacks, underruns and resyncs once a second. It is also a reader, so `watch` and `list` show it.
+
 ## Size
 
 `pages(sizeof(prefix) + blocks * stride)`. The defaults (2 channels, 128 frames, 64 blocks) use about 66 KB and hold 170 ms; the largest (8 channels, 1024 frames, 1024 blocks) use 32 MB.
@@ -113,6 +152,16 @@ Measured on one Mac with `make test-audio` (the numbers move run to run):
 | Publisher killed with `kill -9` under full-speed writing | `SIBERIA_CLOSED` after 1 to 2 ms, 0 torn blocks in 1.1 million |
 | Late blocks in the stress run | 6 to 8 per reader (preemption of the publisher thread over 4 ms) |
 
+Measured with `qa/browser/audio_check.mjs` (outside the sandbox, `build/audio`):
+
+| Check | Result |
+| --- | --- |
+| `pub` and `watch`, 60 s, 48 kHz stereo, block 128 | 47 999.9 frames/s (0.000 percent off); 0 skipped, 0 late |
+| Same, per second | 47 985 to 48 026 frames/s (one block is 0.27 percent of a second) |
+| Second publisher of the project "QA set" | tag `2`; the first stays untagged; both ready after `siberia_audio_ready` |
+| `list` with two publishers, a watcher and a player | readers 2 and 0, 4 ch layout `Kick,Snare,Hat,Room` shown; `no audio streams` when none |
+| `play`, 6 s | 0 underruns, 1 resync (the first callback catching up); listed as a reader. That the tone is audible and free of clicks is a listening check, not made here |
+
 ## Not yet
 
-Resampling, formats other than float32, bindings, tools, and network transport. The publisher never waits for a reader.
+Resampling, formats other than float32, bindings, recording, device selection (`play` uses the default output), and network transport. The publisher never waits for a reader.
