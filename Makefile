@@ -112,11 +112,11 @@ test-python-video: build/libsiberia.dylib
 	python3 bindings/python/test_video.py
 .PHONY: test-python-video
 # Siberia Bus (docs/bus-spec.md): library, monitor, shared lib for the bindings, tests.
-build/siberia_bus.o: src/siberia_bus.c src/siberia_bus_shm.h include/siberia_bus.h | build
+build/siberia_bus.o: src/siberia_bus.c src/siberia_bus_shm.h include/siberia_bus.h src/siberia_map.c include/siberia_map.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 build/libsiberia_bus.a: build/siberia_bus.o
 	libtool -static -o $@ $^
-build/libsiberia_bus.dylib: src/siberia_bus.c src/siberia_bus_shm.h include/siberia_bus.h | build
+build/libsiberia_bus.dylib: src/siberia_bus.c src/siberia_bus_shm.h include/siberia_bus.h src/siberia_map.c include/siberia_map.h | build
 	$(CC) $(CFLAGS) -dynamiclib -fPIC src/siberia_bus.c -o $@
 build/bus-monitor: tools/bus_monitor.c build/libsiberia_bus.a
 	$(CC) $(CFLAGS) tools/bus_monitor.c build/libsiberia_bus.a -o $@
@@ -124,6 +124,11 @@ build/test_bus: test/test_bus.c build/libsiberia_bus.a
 	$(CC) $(CFLAGS) test/test_bus.c build/libsiberia_bus.a -o $@
 # Loopback multicast; BUS_CLOCK_SECONDS=600 runs the full 10 minute clock check.
 BUS_CLOCK_SECONDS ?= 20
+build/test_busmap: test/test_busmap.c build/libsiberia_bus.a
+	$(CC) $(CFLAGS) test/test_busmap.c build/libsiberia_bus.a -o $@
+test-busmap: build/test_busmap
+	build/test_busmap
+.PHONY: test-busmap
 build/test_bus_shm: test/test_bus_shm.c build/libsiberia_bus.a
 	$(CC) $(CFLAGS) test/test_bus_shm.c build/libsiberia_bus.a -o $@
 # Shared-memory transport (SIB-29): shm, then the two UDP fallbacks.

@@ -13,6 +13,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "siberia_map.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,13 +32,15 @@ enum {
   SBUS_CLOCK = 0x0201,
   SBUS_PARAM_DESCRIBE = 0x0301, SBUS_PARAM_VALUES = 0x0302, SBUS_PARAM_SET = 0x0303, SBUS_PARAM_SUBSCRIBE = 0x0304,
   SBUS_CUE_GO = 0x0401, SBUS_SCENE_GO = 0x0402,
+  SBUS_MAP_DESCRIBE = 0x0601, SBUS_MAP_SET = 0x0602,
   SBUS_COLOURS = 0x0501, SBUS_LEVELS = 0x0502, SBUS_ONSET = 0x0503, SBUS_DECK = 0x0504,
   /* Pseudo types delivered only as events, never on the wire. */
   SBUS_EV_PEER_UP = 0x7001, SBUS_EV_PEER_DOWN = 0x7002, SBUS_EV_MASTER = 0x7003
 };
 enum { SBUS_FLAG_ACK_REQ = 1, SBUS_FLAG_AUTH = 2, SBUS_FLAG_RESEND = 4, SBUS_FLAG_UNICAST = 8 };
 enum { SBUS_ROLE_CLOCK_SOURCE = 1, SBUS_ROLE_CLOCK_FOLLOWER = 2, SBUS_ROLE_CUE_SENDER = 4, SBUS_ROLE_CUE_RECEIVER = 8,
-       SBUS_ROLE_PARAM_PUBLISHER = 16, SBUS_ROLE_PARAM_CONTROLLER = 32, SBUS_ROLE_FEED_PUBLISHER = 64, SBUS_ROLE_FEED_SUBSCRIBER = 128 };
+       SBUS_ROLE_PARAM_PUBLISHER = 16, SBUS_ROLE_PARAM_CONTROLLER = 32, SBUS_ROLE_FEED_PUBLISHER = 64, SBUS_ROLE_FEED_SUBSCRIBER = 128,
+       SBUS_ROLE_MAP_OWNER = 256, SBUS_ROLE_MAP_VIEWER = 512 };
 enum { SBUS_ACK_ACCEPTED = 0, SBUS_ACK_DONE = 1, SBUS_ACK_UNKNOWN_KEY = 2, SBUS_ACK_REFUSED = 3, SBUS_ACK_STALE = 4, SBUS_ACK_MALFORMED = 5 };
 enum { SBUS_PARAM_FLOAT = 0, SBUS_PARAM_INT = 1, SBUS_PARAM_BOOL = 2, SBUS_PARAM_ENUM = 3, SBUS_PARAM_TRIGGER = 4, SBUS_PARAM_COLOUR = 5 };
 enum { SBUS_PF_WRITABLE = 1, SBUS_PF_BIPOLAR = 2 };
@@ -101,9 +104,22 @@ typedef struct {
     struct { uint32_t acked_seq; uint16_t acked_type; uint8_t status; char detail[64]; } ack;
     struct { uint64_t onset_ns, onset_local_ns; double beat; float strength; uint8_t kind; char feed[64]; } onset;
     struct { uint64_t frame_ns, frame_local_ns; uint8_t layout, w, h, format; char feed[64]; uint16_t nbytes; uint8_t data[1100]; } colours;
+    struct { sbm_set set; uint32_t id; uint8_t status; } mset;           /* MAP_SET applied (owner) */
+    struct { uint32_t generation; int count; int owner_away; } map;      /* MAP_DESCRIBE: a generation completed (viewer) */
     struct { uint64_t block_ns; uint8_t count, flags; float rms, peak, bands[32]; char feed[64]; } levels;
   } u;
 } sbus_event;
+
+typedef struct {
+  int is_owner;           /* this peer owns the mappings */
+  int owned_elsewhere;    /* wanted to own, another peer does: stay a viewer, show "mapping owned by <owner_name>" */
+  uint64_t owner;         /* sender id of the owner (own id if is_owner), 0 unknown */
+  char owner_name[64];
+  uint32_t generation;
+  int count;
+  int complete;           /* viewer: a complete generation is held */
+  int owner_away;         /* viewer: the owner left; the table is kept */
+} sbus_map_status;
 
 uint64_t sbus_now_ns(void);
 int sbus_addr_is_lan(uint32_t addr_net_order); /* 1 for loopback, 10/8, 172.16/12, 192.168/16, 169.254/16 */
@@ -157,6 +173,16 @@ int sbus_send_onset(sbus *b, const char *feed, uint64_t onset_ns, float strength
 
 /* Test hook: drop the next n messages of this type on send (simulated loss). */
 void sbus_test_drop(sbus *b, int type, int n);
+
+/* Mappings (spec "Mappings"). The owner (the console) keeps the table; viewers (roles |= SBUS_ROLE_MAP_VIEWER)
+ * rebuild it from MAP_DESCRIBE pages and ask for edits with MAP_SET. */
+int sbus_map_own(sbus *b, int remote_edits, uint32_t generation); /* 0 ok; -1 another owner is on the bus (stay a viewer). generation 0 = wall clock seconds */
+void sbus_map_remote_edits(sbus *b, int on);
+int sbus_map_apply(sbus *b, const sbm_set *s, uint32_t *id);      /* owner's own edit; returns an SBM_ACK_* status, publishes */
+int sbus_map_send(sbus *b, uint64_t owner, const sbm_set *s);      /* viewer: acknowledged MAP_SET to the owner (0 = the known one); seq or -1; poll sbus_cue_state(seq) */
+int sbus_map_info(sbus *b, sbus_map_status *out);
+int sbus_map_get(sbus *b, int index, sbm_mapping *out);            /* 0 ok, -1 out of range */
+int sbus_map_json(sbus *b, char *out, size_t size);                /* the table as JSON */
 
 #ifdef __cplusplus
 }

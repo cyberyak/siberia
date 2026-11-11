@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "siberia_bus_shm.h"
+#include "siberia_map.c" /* the MAP codec lives in libsiberia too; one copy here keeps the bus library standalone */
 
 #define MAX_PEERS 32
 #define MAX_PARAMS 128
@@ -112,8 +113,13 @@ struct sbus {
   uint64_t query_last[4];
   int drop_type[4], drop_n[4];
   uint64_t t_start;
+  /* mappings: the owner keeps mt, a viewer rebuilds mv from the owner map_src */
+  sbm_table *mt; sbm_view *mv; uint64_t map_src; int map_wants_own;
+  int map_active, map_cursor, map_pages; uint64_t map_last_tx;
 };
 
+static void map_publish(sbus *b);
+static void map_peer_gone(sbus *b, uint64_t id);
 static void push_event(sbus *b, const sbus_event *ev) {
   int next = (b->ev_head + 1) % EVQ;
   if (next == b->ev_tail) return; /* full: drop, never block the bus thread */
@@ -190,7 +196,7 @@ static size_t enc_hello(sbus *b, uint8_t state, uint8_t *out) {
   w_str(&w, b->app, SBUS_NAME_MAX); w_str(&w, b->name, SBUS_NAME_MAX); w_str(&w, b->project, SBUS_NAME_MAX); w_str(&w, b->tag, SBUS_NAME_MAX);
   return w.n;
 }
-static const uint16_t ALL_TYPES[] = {0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x201, 0x301, 0x302, 0x303, 0x304, 0x401, 0x402, 0x501, 0x502, 0x503};
+static const uint16_t ALL_TYPES[] = {0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x201, 0x301, 0x302, 0x303, 0x304, 0x401, 0x402, 0x501, 0x502, 0x503, 0x601, 0x602};
 static size_t enc_caps(sbus *b, uint8_t *out) {
   W w = {out, 0, MAX_PAYLOAD, 0};
   w_u32(&w, b->cfg.roles); w_u32(&w, b->cfg.output_latency_us); w_u32(&w, 0); w_u8(&w, b->cfg.clock_rank);
@@ -575,12 +581,62 @@ static void handle_subscribe(sbus *b, peer *p, R *r, uint64_t now) {
 static void handle_query(sbus *b, peer *p, R *r, uint64_t now) {
   uint64_t target = r_u64(r); unsigned type = r_u16(r); if (r->err || (target && target != b->id)) return;
   (void)p;
-  int slot = type == SBUS_CAPABILITIES ? 0 : type == SBUS_PARAM_DESCRIBE ? 1 : type == SBUS_CLOCK ? 2 : -1;
+  int slot = type == SBUS_CAPABILITIES ? 0 : type == SBUS_PARAM_DESCRIBE ? 1 : type == SBUS_CLOCK ? 2 : type == SBUS_MAP_DESCRIBE ? 3 : -1;
   if (slot < 0 || now - b->query_last[slot] < 100000000ull) return; /* merge answers within 100 ms */
   b->query_last[slot] = now;
   if (type == SBUS_CAPABILITIES) send_caps(b);
   else if (type == SBUS_PARAM_DESCRIBE) { if (b->lp_n) send_describe(b); }
+  else if (type == SBUS_MAP_DESCRIBE) { if (b->mt) map_publish(b); }
   else if (b->cfg.clock_rank) send_clock(b, now);
+}
+
+/* ---- mappings ---- */
+static void map_publish(sbus *b) { b->map_active = 1; b->map_cursor = 0; b->map_pages = sbm_pages(b->mt, SBM_PAYLOAD_MAX); b->map_last_tx = sbus_now_ns(); }
+static void map_pages_out(sbus *b, int max) { /* spaced: a few pages per bus tick, never a burst */
+  for (int i = 0; i < max && b->map_active; i++) {
+    uint8_t pl[SBM_PAYLOAD_MAX + 16]; int n = sbm_encode_page(b->mt, b->map_cursor, SBM_PAYLOAD_MAX, pl, sizeof pl);
+    if (n > 0) send_msg(b, SBUS_MAP_DESCRIBE, 0, pl, (size_t)n, NULL);
+    if (++b->map_cursor >= b->map_pages) b->map_active = 0;
+  }
+}
+static void map_tick(sbus *b, uint64_t now) {
+  if (!b->mt) return;
+  if (!b->map_active && now - b->map_last_tx >= 1000000000ull) map_publish(b); /* a page a second repairs loss */
+  map_pages_out(b, 4);
+}
+static void map_peer_gone(sbus *b, uint64_t id) {
+  if (b->mv && id == b->map_src) sbm_view_owner_away(b->mv, 1);
+}
+static void handle_map_describe(sbus *b, peer *p, const uint8_t *pl, size_t len, uint64_t now) {
+  if (b->mt) return; /* we own the table */
+  uint64_t from = p->info.sender;
+  if (!b->mv) { b->mv = calloc(1, sizeof *b->mv); if (!b->mv) return; sbm_view_init(b->mv); }
+  if (b->map_src != from) {
+    peer *cur = b->map_src ? find_peer(b, b->map_src) : NULL;
+    if (cur && !b->mv->owner_away) return; /* a second owner stays out: the first one is shown */
+    sbm_view_init(b->mv); b->map_src = from;
+  }
+  int r = sbm_view_page(b->mv, pl, len);
+  if (r == 1) {
+    b->mv->owner_away = 0;
+    sbus_event ev; ev_base(&ev, SBUS_MAP_DESCRIBE, from, 0, 0, 0, now);
+    ev.u.map.generation = b->mv->table.generation; ev.u.map.count = b->mv->table.count; ev.u.map.owner_away = 0; push_event(b, &ev);
+  }
+}
+static void handle_map_set(sbus *b, peer *p, uint32_t seq, uint8_t flags, uint64_t t, const uint8_t *pl, size_t len, uint64_t now) {
+  if (!b->mt) return;
+  sbm_set s; memset(&s, 0, sizeof s);
+  if (sbm_decode_set(pl, len, &s) < 0) { if (flags & SBUS_FLAG_ACK_REQ) send_ack(b, p, seq, SBUS_MAP_SET, SBUS_ACK_MALFORMED, "malformed"); return; }
+  if (s.target != b->id) return;
+  int prev = dedupe(p, seq);
+  if (prev >= 0) { if (flags & SBUS_FLAG_ACK_REQ) send_ack(b, p, seq, SBUS_MAP_SET, prev, ""); return; }
+  uint32_t id = 0; int status = sbm_apply_set(b->mt, &s, &id);
+  remember(p, seq, status);
+  if (flags & SBUS_FLAG_ACK_REQ) send_ack(b, p, seq, SBUS_MAP_SET, status, ""); /* first: within 20 ms */
+  if (status == SBUS_ACK_DONE) {
+    sbus_event ev; ev_base(&ev, SBUS_MAP_SET, p->info.sender, seq, flags, t, now); ev.u.mset.set = s; ev.u.mset.id = id; ev.u.mset.status = (uint8_t)status; push_event(b, &ev);
+    map_publish(b); map_pages_out(b, 4);
+  }
 }
 
 static void handle_feed(sbus *b, peer *p, int type, uint32_t seq, uint8_t flags, uint64_t t, R *r, uint64_t now) {
@@ -649,16 +705,23 @@ static void handle(sbus *b, const uint8_t *buf, size_t n, const struct sockaddr_
   if (via_shm) p->via_shm = 1;
   p->info.last_seen_ns = now;
   switch (type) {
-  case SBUS_HELLO: case SBUS_PRESENCE: handle_hello(b, p, (int)type, &r, is_new, now); break;
-  case SBUS_BYE: { sbus_event ev; ev_base(&ev, SBUS_EV_PEER_DOWN, sender, seq, 0, 0, now); push_event(b, &ev); p->used = 0;
+  case SBUS_HELLO: case SBUS_PRESENCE: handle_hello(b, p, (int)type, &r, is_new, now); if (is_new && b->mt) map_publish(b); break;
+  case SBUS_BYE: { sbus_event ev; ev_base(&ev, SBUS_EV_PEER_DOWN, sender, seq, 0, 0, now); push_event(b, &ev); p->used = 0; map_peer_gone(b, sender);
                    if (b->master == sender) { b->master = 0; } break; }
   case SBUS_CAPABILITIES: {
     if (!latest_wins_ok(p, (int)type, seq)) break;
-    p->info.roles = r_u32(&r); p->info.output_latency_us = r_u32(&r); r_u32(&r); p->info.clock_rank = (uint8_t)r_u8(&r); break; }
+    p->info.roles = r_u32(&r); p->info.output_latency_us = r_u32(&r); r_u32(&r); p->info.clock_rank = (uint8_t)r_u8(&r);
+    if (b->mt && (p->info.roles & SBUS_ROLE_MAP_OWNER) && sender < b->id) { /* two owners: the lower sender id keeps the role */
+      free(b->mt); b->mt = NULL; b->map_active = 0; b->map_wants_own = 1; b->map_src = sender;
+      b->cfg.roles = (b->cfg.roles & ~(uint32_t)SBUS_ROLE_MAP_OWNER) | SBUS_ROLE_MAP_VIEWER; send_caps(b);
+    }
+    break; }
   case SBUS_TIME_PING: case SBUS_TIME_PONG: handle_time(b, p, (int)type, &r, now); break;
   case SBUS_ACK: handle_ack(b, p, &r, now); break;
   case SBUS_QUERY: handle_query(b, p, &r, now); break;
   case SBUS_CLOCK: if (latest_wins_ok(p, (int)type, seq)) handle_clock(b, p, seq, &r, now); break;
+  case SBUS_MAP_DESCRIBE: handle_map_describe(b, p, buf + SBUS_HEADER, len, now); break;
+  case SBUS_MAP_SET: handle_map_set(b, p, seq, (uint8_t)flags, t, buf + SBUS_HEADER, len, now); break;
   case SBUS_PARAM_DESCRIBE: handle_describe(p, &r); break;
   case SBUS_PARAM_VALUES: if (latest_wins_ok(p, (int)type, seq)) handle_values(b, p, &r); break;
   case SBUS_PARAM_SET: handle_pset(b, p, seq, (uint8_t)flags, t, &r, now); break;
@@ -679,10 +742,11 @@ static void tick(sbus *b, uint64_t now) {
   for (int i = 0; i < MAX_PEERS; i++) {
     peer *p = &b->peers[i]; if (!p->used) continue;
     if (now - p->info.last_seen_ns > PEER_TIMEOUT_NS) {
-      sbus_event ev; ev_base(&ev, SBUS_EV_PEER_DOWN, p->info.sender, 0, 0, 0, now); push_event(b, &ev); p->used = 0;
+      sbus_event ev; ev_base(&ev, SBUS_EV_PEER_DOWN, p->info.sender, 0, 0, 0, now); push_event(b, &ev); p->used = 0; map_peer_gone(b, p->info.sender);
       if (b->master == p->info.sender) b->master = 0;
     }
   }
+  map_tick(b, now);
   election(b, now);
   if (b->cfg.clock_rank) {
     uint64_t every = b->is_master ? 50000000ull : 500000000ull;
@@ -703,7 +767,7 @@ static void tick(sbus *b, uint64_t now) {
 /* ---- shared memory: find peers in the registry, link and unlink ---- */
 static void shm_unlink_peer(sbus *b, shmlink *l, uint64_t now) {
   peer *p = find_peer(b, l->id);
-  if (p) { sbus_event ev; ev_base(&ev, SBUS_EV_PEER_DOWN, l->id, 0, 0, 0, now); push_event(b, &ev); p->used = 0; if (b->master == l->id) b->master = 0; }
+  if (p) { sbus_event ev; ev_base(&ev, SBUS_EV_PEER_DOWN, l->id, 0, 0, 0, now); push_event(b, &ev); p->used = 0; map_peer_gone(b, l->id); if (b->master == l->id) b->master = 0; }
   munmap(l->seg, sizeof(shm_seg)); l->used = 0;
 }
 static void shm_scan(sbus *b, uint64_t now) {
@@ -855,7 +919,7 @@ void sbus_close(sbus *b) {
   shm_stop(b);
   close(b->msock); close(b->usock);
   pthread_mutex_destroy(&b->mu); pthread_cond_destroy(&b->cv);
-  free(b);
+  free(b->mt); free(b->mv); free(b);
 }
 int sbus_shm_active(const sbus *b) { return b->seg != NULL; }
 int sbus_peer_transport(sbus *b, uint64_t sender) {
@@ -1054,7 +1118,7 @@ static const char *type_name(int t) {
   case SBUS_CLOCK: return "CLOCK"; case SBUS_PARAM_DESCRIBE: return "PARAM_DESCRIBE"; case SBUS_PARAM_VALUES: return "PARAM_VALUES";
   case SBUS_PARAM_SET: return "PARAM_SET"; case SBUS_PARAM_SUBSCRIBE: return "PARAM_SUBSCRIBE"; case SBUS_CUE_GO: return "CUE_GO";
   case SBUS_SCENE_GO: return "SCENE_GO"; case SBUS_COLOURS: return "COLOURS"; case SBUS_LEVELS: return "LEVELS"; case SBUS_ONSET: return "ONSET";
-  case SBUS_DECK: return "DECK"; case SBUS_EV_PEER_UP: return "PEER_UP"; case SBUS_EV_PEER_DOWN: return "PEER_DOWN"; case SBUS_EV_MASTER: return "MASTER";
+  case SBUS_DECK: return "DECK"; case SBUS_MAP_DESCRIBE: return "MAP_DESCRIBE"; case SBUS_MAP_SET: return "MAP_SET"; case SBUS_EV_PEER_UP: return "PEER_UP"; case SBUS_EV_PEER_DOWN: return "PEER_DOWN"; case SBUS_EV_MASTER: return "MASTER";
   default: return "UNKNOWN";
   }
 }
@@ -1084,6 +1148,10 @@ int sbus_event_json(const sbus_event *ev, char *out, size_t size) {
     CAT(",\"index\":%u,\"value\":%.9g,\"ramp_ms\":%u,\"key\":\"", ev->u.pset.index, ev->u.pset.value, ev->u.pset.ramp_ms); jesc(out, size, ev->u.pset.key); CAT("\""); break;
   case SBUS_ACK:
     CAT(",\"acked_seq\":%u,\"acked_type\":\"%s\",\"status\":%u,\"detail\":\"", ev->u.ack.acked_seq, type_name(ev->u.ack.acked_type), ev->u.ack.status); jesc(out, size, ev->u.ack.detail); CAT("\""); break;
+  case SBUS_MAP_SET:
+    CAT(",\"op\":%u,\"id\":%u,\"status\":%u", ev->u.mset.set.op, ev->u.mset.id, ev->u.mset.status); break;
+  case SBUS_MAP_DESCRIBE:
+    CAT(",\"generation\":%u,\"count\":%d", ev->u.map.generation, ev->u.map.count); break;
   case SBUS_ONSET:
     CAT(",\"onset_ns\":%llu,\"beat\":%.6f,\"strength\":%.4f,\"kind\":%u,\"feed\":\"", (unsigned long long)ev->u.onset.onset_ns, jnum(ev->u.onset.beat), ev->u.onset.strength, ev->u.onset.kind); jesc(out, size, ev->u.onset.feed); CAT("\""); break;
   case SBUS_COLOURS: {
@@ -1110,4 +1178,66 @@ int sbus_peers_json(sbus *b, char *out, size_t size) {
     CAT("\",\"tag\":\""); jesc(out, size, pi[i].tag); CAT("\"}");
   }
   CAT("]"); return (int)strlen(out);
+}
+
+/* ---- mappings API ---- */
+int sbus_map_own(sbus *b, int remote_edits, uint32_t generation) {
+  pthread_mutex_lock(&b->mu); int r = 0;
+  for (int i = 0; i < MAX_PEERS; i++) if (b->peers[i].used && (b->peers[i].info.roles & SBUS_ROLE_MAP_OWNER)) { b->map_wants_own = 1; b->map_src = b->peers[i].info.sender; r = -1; }
+  if (r == 0 && !b->mt && (b->mt = calloc(1, sizeof *b->mt))) {
+    sbm_table_init(b->mt, generation ? generation : (uint32_t)time(NULL)); b->mt->remote_edits = remote_edits;
+    b->cfg.roles = (b->cfg.roles & ~(uint32_t)SBUS_ROLE_MAP_VIEWER) | SBUS_ROLE_MAP_OWNER;
+    send_caps(b); map_publish(b); map_pages_out(b, 4);
+  }
+  pthread_mutex_unlock(&b->mu); return r;
+}
+void sbus_map_remote_edits(sbus *b, int on) { pthread_mutex_lock(&b->mu); if (b->mt) b->mt->remote_edits = on; pthread_mutex_unlock(&b->mu); }
+int sbus_map_apply(sbus *b, const sbm_set *s, uint32_t *id) {
+  pthread_mutex_lock(&b->mu); int r = -1;
+  if (b->mt) {
+    int save = b->mt->remote_edits; b->mt->remote_edits = 1; r = sbm_apply_set(b->mt, s, id); b->mt->remote_edits = save;
+    if (r == SBM_ACK_DONE) { map_publish(b); map_pages_out(b, 4); }
+  }
+  pthread_mutex_unlock(&b->mu); return r;
+}
+int sbus_map_send(sbus *b, uint64_t owner, const sbm_set *s) {
+  uint8_t out[MAX_PAYLOAD]; pthread_mutex_lock(&b->mu); int seq = -1;
+  if (!owner) owner = b->map_src;
+  if (owner) {
+    sbm_set c = *s; c.target = owner; if (!c.generation && b->mv) c.generation = b->mv->table.generation;
+    int n = sbm_encode_set(&c, out, sizeof out);
+    if (n > 0) seq = pending_start(b, SBUS_MAP_SET, 0, out, (size_t)n, owner, NULL);
+  }
+  pthread_mutex_unlock(&b->mu); return seq;
+}
+int sbus_map_info(sbus *b, sbus_map_status *o) {
+  memset(o, 0, sizeof *o); pthread_mutex_lock(&b->mu);
+  if (b->mt) { o->is_owner = 1; o->owner = b->id; snprintf(o->owner_name, 64, "%s", b->name); o->generation = b->mt->generation; o->count = b->mt->count; o->complete = 1; }
+  else {
+    o->owned_elsewhere = b->map_wants_own; o->owner = b->map_src; peer *p = b->map_src ? find_peer(b, b->map_src) : NULL;
+    if (p) snprintf(o->owner_name, 64, "%s", p->info.name);
+    if (b->mv) { o->generation = b->mv->table.generation; o->count = b->mv->table.count; o->complete = b->mv->complete; o->owner_away = b->mv->owner_away; }
+  }
+  pthread_mutex_unlock(&b->mu); return o->owner != 0 || o->complete;
+}
+int sbus_map_get(sbus *b, int index, sbm_mapping *out) {
+  pthread_mutex_lock(&b->mu); const sbm_table *t = b->mt ? b->mt : b->mv ? &b->mv->table : NULL;
+  int r = -1; if (t && index >= 0 && index < t->count) { *out = t->entries[index]; r = 0; }
+  pthread_mutex_unlock(&b->mu); return r;
+}
+static void jident(char *out, size_t size, const sbm_identity *i) {
+  CAT("{\"kind\":%u,\"project\":\"", i->kind); jesc(out, size, i->project); CAT("\",\"tag\":\""); jesc(out, size, i->tag); CAT("\",\"key\":\""); jesc(out, size, i->key); CAT("\"}");
+}
+int sbus_map_json(sbus *b, char *out, size_t size) {
+  sbus_map_status in; sbus_map_info(b, &in); out[0] = 0;
+  CAT("{\"owner\":\"%016llx\",\"owner_name\":\"", (unsigned long long)in.owner); jesc(out, size, in.owner_name);
+  CAT("\",\"is_owner\":%d,\"owned_elsewhere\":%d,\"owner_away\":%d,\"generation\":%u,\"count\":%d,\"mappings\":[", in.is_owner, in.owned_elsewhere, in.owner_away, in.generation, in.count);
+  static const char *states[] = {"live", "away", "hidden", "removed"};
+  for (int i = 0; i < in.count; i++) {
+    sbm_mapping m; if (sbus_map_get(b, i, &m)) break;
+    CAT("%s{\"id\":%u,\"state\":\"%s\",\"enabled\":%d,\"gain\":%.6g,\"centre\":%.6g,\"range\":%.6g,\"smooth_ms\":%u,\"when_lost\":%u,\"src\":",
+        i ? "," : "", m.id, states[m.state & 3], m.enabled, (double)m.gain, (double)m.centre, (double)m.range, m.smooth_ms, m.when_lost);
+    jident(out, size, &m.src); CAT(",\"dst\":"); jident(out, size, &m.dst); CAT("}");
+  }
+  CAT("]}"); return (int)strlen(out);
 }
